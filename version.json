@@ -1,10 +1,10 @@
 {
   "name": "천문사 PC 관리",
-  "version": "1.0.2",
-  "released_at": "2026-12-15",
+  "version": "1.0.3",
+  "released_at": "2026-12-16",
   "min_python": "3.8",
   "entry": "pc_manager.py",
   "program_id": "cheonmunsa.pc_manager",
   "download_url": "https://raw.githubusercontent.com/bgl730910-dotcom/cheonmunsa-pc-manager/main/pc_manager.py",
-  "notes": "v1.0.2 — ① 진단·비서 처방(휴지통 항목 + 추가 조치) ② 임시파일·브라우저 캐시 한 번에 청소 ③ 응급복구 3종(DNS 초기화·탐색기 재시작·시스템 파일 검사) ④ 시작프로그램 켜기/끄기(되돌리기 지원) ⑤ 프로세스 실시간 목록·안전 종료(핵심 프로세스 차단) ⑥ 설치된 프로그램 목록·제조사 제거창 열기 ⑦ 디스크 여유 공간(20GB/10%)·반복 오류 경고 배너. 창을 3개 탭으로 정리했습니다."
+  "notes": "v1.0.3 — ② 탭에 하위 칸 3개를 더했습니다. ① 개발·AI 찌꺼기: Ollama 모델·허깅페이스·pip/npm/Gradle·안드로이드 캐시와 프로젝트 안의 node_modules·build·dist·__pycache__·오래된 .venv를 용량·마지막 사용일·안전도(안전/주의/삭제 금지)와 함께 보여 주고 체크한 것만 정리합니다(소스 코드·.git은 목록에도 넣지 않음). ② 중복·옛날 설치파일: 다운로드·바탕 화면·문서에서 크기와 SHA256이 실제로 같은 사본만 중복으로 묶고 30일 넘은 .exe·.msi·.apk·.zip·.7z를 용량순으로 보여 줍니다. ③ RAM 쾌적화: 지금 RAM 사용률·남은 메모리를 보여 주고 [지금 쾌적화]로 브라우저 캐시를 비우고 프로세스 워킹셋을 정리한 뒤 전후 메모리를 표시합니다(프로그램 종료는 고른 것만, 핵심 프로세스는 그대로 차단). 진단 보고서에 dev_ai_leftovers·duplicate_and_installers·memory가 추가되고 처방전에 clean_dev_cache·clean_duplicates·ram_boost가 늘었습니다(기존 기능·형식 그대로)."
 }

@@ -20,6 +20,18 @@
   kill_process·flush_dns)를 담아 한 번에 적용할 수 있고, 디스크 여유 공간(20GB·10% 미만)과
   반복되는 윈도우 오류를 창 위쪽 경고 배너와 진단 보고서(alerts·health)로 알린다.
 
+  [v1.0.3에서 더한 기능] ② 탭을 하위 칸으로 나누어
+   · 개발·AI 찌꺼기 — Ollama 모델·허깅페이스·pip/npm·Gradle·안드로이드 캐시와 프로젝트 안의
+     node_modules·build·dist·__pycache__·오래된 .venv 를 용량·마지막 사용일·안전도(안전/주의/삭제 금지)와
+     함께 보여 주고 체크한 것만 휴지통으로 옮긴다. 소스 코드와 .git 은 목록에도 삭제 대상에도 넣지 않는다.
+   · 중복·옛날 설치파일 — 다운로드·바탕 화면·문서에서 크기와 SHA256 이 실제로 같은 사본만 중복으로
+     묶고, 30일 넘은 .exe .msi .apk .zip .7z 를 찾아 용량순으로 보여 준다(시스템 폴더는 훑지도 않는다).
+   · RAM 쾌적화 — 지금 RAM 사용률과 남은 메모리를 보여 주고, [지금 쾌적화]로 브라우저 캐시를 비우고
+     프로세스 워킹셋(psapi.EmptyWorkingSet)을 정리한 뒤 전후 메모리를 그대로 보여 준다. 프로그램 종료는
+     사용자가 고른 것만 하고 핵심 프로세스 25+종은 그대로 막는다.
+  진단 보고서에 dev_ai_leftovers · duplicate_and_installers · memory 가 추가되고, 처방전에
+  clean_dev_cache · clean_duplicates · ram_boost 가 늘었다(기존 필드·형식 그대로).
+
 외부 라이브러리 없음(Python 3.8+ 표준 라이브러리만 사용). Windows 10/11 기준.
 """
 
@@ -28,6 +40,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import hashlib
 import json
 import ntpath
 import os
@@ -48,7 +61,7 @@ import urllib.request
 # ---------------------------------------------------------------------------
 
 PROGRAM_NAME = "천문사 PC 관리"
-PROGRAM_VERSION = "1.0.2"
+PROGRAM_VERSION = "1.0.3"
 PROGRAM_ID = "cheonmunsa.pc_manager"
 SCHEMA_VERSION = 1
 
@@ -85,6 +98,29 @@ EVENT_REPEAT_WARN_COUNT = 10              # 같은 오류가 10번 이상 반복
 TEMP_MIN_AGE_SECONDS = 3600               # 1시간 안에 손댄 파일은 건너뛴다
 TEMP_MAX_ITEMS_PER_FOLDER = 300           # 한 폴더에서 한 번에 옮길 최대 개수
 TEMP_MEASURE_SECONDS = 25.0
+
+# v1.0.3 — 개발·AI 찌꺼지 찾기
+DEV_MAX_ITEMS = 80                        # 화면·보고서에 올릴 최대 개수
+DEV_WALK_DEPTH = 4                        # 프로젝트 안을 내려가 보는 깊이
+DEV_WALK_BUDGET_SECONDS = 40.0            # 캐시 폴더 찾기에 쓰는 시간
+DEV_MEASURE_SECONDS = 8.0                 # 폴더 하나의 용량을 재는 시간 한계
+DEV_MEASURE_BUDGET_SECONDS = 45.0         # 전체 재기 시간 한계(넘으면 목록을 끊는다)
+DEV_OLD_VENV_DAYS = 30                    # 오래 쓰지 않은 가상환경만 '주의' 목록에 올린다
+DEV_REPORT_MIN_BYTES = 10 * 1024 ** 2     # 보고서에는 10MB 이상만
+DEV_REPORT_TOP = 25
+
+# v1.0.3 — 중복 파일·옛날 설치파일
+DUP_MIN_BYTES = 1024 ** 2                 # 1MB 미만은 해시를 계산하지 않는다
+DUP_MAX_FILES = 60000                     # 한 번에 훑을 파일 수 한계
+DUP_BUDGET_SECONDS = 60.0                 # 훑는 시간 한계
+DUP_HASH_CHUNK = 1024 ** 2
+DUP_VERIFY_BUDGET_SECONDS = 30.0
+OLD_INSTALLER_DAYS = 30                   # 30일 넘게 쓰지 않은 설치·압축 파일
+OLD_INSTALLER_EXTS = (".exe", ".msi", ".apk", ".zip", ".7z")
+
+# v1.0.3 — RAM 쾌적화
+RAM_CANDIDATE_MIN_MB = 80.0               # 유휴 프로그램 후보로 올릴 최소 메모리
+RAM_CANDIDATE_LIMIT = 12
 
 IS_WINDOWS = os.name == "nt"
 NOW_DISPLAY_FMT = "%Y-%m-%d %H:%M:%S"
@@ -2608,6 +2644,1100 @@ def clean_temp_targets(paths, mode="recycle", dry_run=False, env=None,
 
 
 # ---------------------------------------------------------------------------
+# 개발·AI 찌꺼기 (v1.0.3)
+#
+#   아는 자리(AI 모델·설치 캐시)는 정해진 목록으로, 프로젝트 안의 재생성 캐시
+#   (node_modules·build·__pycache__ …)는 정해진 깊이까지만 찾아 용량·마지막 사용일·
+#   안전도과 함께 보여 준다. 소스 코드 자체와 .git 은 목록에도 삭제 대상에도 넣지 않는다.
+# ---------------------------------------------------------------------------
+
+DEV_SAFETY_LABELS = {"safe": "안전", "check": "주의", "danger": "삭제 금지"}
+
+# (기준 환경변수, 그 아래 경로 조각, 화면 이름, 안전도, 설명)
+DEV_KNOWN_SPECS = (
+    ("USERPROFILE", (".ollama", "models"), "Ollama AI 모델", "check",
+     "지우면 쓰던 모델을 다시 내려받아야 합니다(수 GB~수십 GB)."),
+    ("USERPROFILE", (".cache", "huggingface"), "허깅페이스 모델 캐시", "safe",
+     "다음에 쓸 때 다시 내려받습니다."),
+    ("USERPROFILE", (".cache", "torch"), "PyTorch 모델 캐시", "safe", ""),
+    ("USERPROFILE", (".cache", "pip"), "pip 설치 캐시(.cache)", "safe", ""),
+    ("USERPROFILE", (".cache", "uv"), "uv 설치 캐시(.cache)", "safe", ""),
+    ("LOCALAPPDATA", ("pip", "Cache"), "pip 설치 캐시(AppData)", "safe", ""),
+    ("LOCALAPPDATA", ("npm-cache",), "npm 캐시", "safe", ""),
+    ("APPDATA", ("npm-cache",), "npm 캐시(Roaming)", "safe", ""),
+    ("LOCALAPPDATA", ("Yarn", "Cache"), "Yarn 캐시", "safe", ""),
+    ("LOCALAPPDATA", ("pnpm-cache",), "pnpm 캐시", "safe", ""),
+    ("USERPROFILE", (".gradle", "caches"), "Gradle 빌드 캐시", "safe",
+     "다음 빌드 때 다시 받습니다."),
+    ("USERPROFILE", (".android", "cache"), "안드로이드 빌드 캐시", "safe", ""),
+    ("USERPROFILE", (".nuget", "packages"), "NuGet 패키지 캐시", "check",
+     "다시 받으면 되지만 빌드가 느려질 수 있습니다."),
+    ("USERPROFILE", (".cargo", "registry"), "Rust(Cargo) 패키지 캐시", "safe", ""),
+    ("USERPROFILE", (".m2", "repository"), "Maven(자바) 패키지 캐시", "check", ""),
+    ("USERPROFILE", (".cache", "ms-playwright"), "Playwright 브라우저 캐시", "safe", ""),
+    ("LOCALAPPDATA", ("Programs", "Ollama"), "Ollama 프로그램 본체", "danger",
+     "프로그램 자체입니다. 목록에만 보여 주고 지우지 않습니다 "
+     "(지우려면 ③ 탭 [설치된 프로그램]에서 제거하세요)."),
+)
+
+# 프로젝트 안에서 찾을 재생성 캐시 폴더 이름 → (안전도, 설명)
+DEV_CACHE_NAMES = {
+    "node_modules": ("check", "지우면 그 프로젝트에서 npm install 을 다시 해야 합니다."),
+    "__pycache__": ("safe", "파이썬이 다시 만듭니다."),
+    ".pytest_cache": ("safe", "시험 기록 캐시입니다."),
+    ".mypy_cache": ("safe", ""),
+    ".ruff_cache": ("safe", ""),
+    ".tox": ("check", ""),
+    "build": ("check", "빌드 결과물입니다. 필요하면 다시 빌드해야 합니다."),
+    "dist": ("check", "배포용 결과물입니다. 필요하면 다시 만들어야 합니다."),
+    ".venv": ("check", "가상환경입니다. 지우면 다시 만들어야 합니다."),
+    "venv": ("check", "가상환경입니다. 지우면 다시 만들어야 합니다."),
+}
+
+# 이 이름의 폴더 안으로는 내려가지 않는다(느리거나, 사용자 자료·소스·구름 폴더).
+DEV_SKIP_DIR_NAMES = frozenset((
+    "appdata", "windows", "program files", "program files (x86)", "programdata",
+    "$recycle.bin", "system volume information", "onedrive", "google 드라이브",
+    "google drive", "내 드라이브", "my drive", ".git", ".hg", ".svn",
+    "node_modules", "__pycache__", ".venv", "venv", ".ollama", ".cache", ".gradle",
+    ".android", ".nuget", ".cargo", ".m2", "library", "site-packages",
+    "third_party", "music", "pictures", "videos", "영상", "사진",
+))
+
+
+def dev_spec_path(base_var, parts, env=None):
+    r"""환경변수 기준의 폴더 경로(%USERPROFILE%\.ollama\models 같은 것)."""
+    env = os.environ if env is None else env
+    if base_var == "USERPROFILE":
+        base = user_profile(env)
+    else:
+        base = _env_path(env, base_var)
+    if not base:
+        return ""
+    return join_path(base, *parts)
+
+
+def dev_scan_roots(env=None):
+    """프로젝트 폴더를 찾아볼 자리(사용자 폴더와 흔한 개발 폴더)."""
+    env = os.environ if env is None else env
+    prof = user_profile(env)
+    raw = []
+    if prof:
+        raw.append(prof)
+        for name in ("Desktop", "Documents", "Downloads", "source", "repos", "projects",
+                     "dev", "Dev", "workspace", "PycharmProjects", "VSCodeProjects",
+                     "바탕 화면", "문서"):
+            raw.append(join_path(prof, name))
+    for letter in ("C", "D", "E"):
+        for name in ("dev", "Dev", "projects", "work", "Work"):
+            raw.append("%s:\\%s" % (letter, name))
+    found = []
+    keys = []
+    for path in raw:
+        key = win_norm(path)
+        if not key or key in keys:
+            continue
+        try:
+            if not os.path.isdir(path) or looks_like_cloud_drive(path):
+                continue
+        except OSError:
+            continue
+        keys.append(key)
+        found.append((key, path))
+    found.sort(key=lambda kv: len(kv[0]))
+    kept = []
+    kept_keys = []
+    for key, path in found:
+        if any(_is_under(key, other) for other in kept_keys):
+            continue
+        kept_keys.append(key)
+        kept.append(path)
+    return kept
+
+
+def _walk_dev_caches(roots, budget=DEV_WALK_BUDGET_SECONDS, max_depth=DEV_WALK_DEPTH):
+    """프로젝트 안의 재생성 캐시 폴더를 찾는다(.git·숨김 폴더·구름 폴더는 내려가지 않음)."""
+    started = time.time()
+    found = []
+    truncated = False
+    for root in roots or []:
+        stack = [(root, 0)]
+        while stack:
+            if time.time() - started > budget:
+                truncated = True
+                stack = []
+                break
+            folder, depth = stack.pop()
+            if depth >= int(max_depth):
+                continue
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                low = entry.name.lower()
+                if low in DEV_CACHE_NAMES:
+                    found.append({"path": entry.path, "name": entry.name, "parent": folder})
+                    continue
+                if low in DEV_SKIP_DIR_NAMES or low.startswith("."):
+                    continue
+                stack.append((entry.path, depth + 1))
+    return found, truncated
+
+
+def measure_folder(path, max_seconds=DEV_MEASURE_SECONDS):
+    """폴더 안 전체 용량·파일 수·가장 새로운 파일 시각(바로가기는 따라가지 않는다)."""
+    started = time.time()
+    total = 0
+    files = 0
+    newest = 0.0
+    truncated = False
+    try:
+        for dirpath, dirnames, filenames in os.walk(path, topdown=True,
+                                                    onerror=lambda e: None):
+            if time.time() - started > max_seconds:
+                truncated = True
+                break
+            keep = []
+            for name in dirnames:
+                full = os.path.join(dirpath, name)
+                try:
+                    if os.path.islink(full):
+                        continue
+                    st = os.lstat(full)
+                    if getattr(st, "st_file_attributes", 0) & 0x400:
+                        continue
+                except OSError:
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            for name in filenames:
+                try:
+                    st = os.lstat(os.path.join(dirpath, name))
+                except OSError:
+                    continue
+                total += int(st.st_size)
+                files += 1
+                if st.st_mtime > newest:
+                    newest = st.st_mtime
+    except Exception:
+        pass
+    return {"bytes": total, "files": files, "newest": newest, "truncated": truncated,
+            "seconds": round(time.time() - started, 1)}
+
+
+def _fmt_mtime(ts):
+    try:
+        return datetime.datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def dev_leftover_items(env=None, deep=True, min_bytes=0, max_items=DEV_MAX_ITEMS,
+                       walk_budget=DEV_WALK_BUDGET_SECONDS,
+                       measure_budget=DEV_MEASURE_BUDGET_SECONDS):
+    """개발·AI 찌꺼기 목록(용량 큰 순서)."""
+    env = os.environ if env is None else env
+    now = time.time()
+    started = time.time()
+    items = []
+    seen = set()
+    over_budget = {"value": False}
+
+    def _add(path, label, safety, note, kind, info=None):
+        if not path:
+            return
+        norm = win_norm(path)
+        if not norm or norm in seen:
+            return
+        if ".git" in [p for p in norm.split("\\") if p]:
+            return
+        try:
+            if not os.path.isdir(path):
+                return
+        except OSError:
+            return
+        if time.time() - started > float(measure_budget):
+            over_budget["value"] = True
+            return
+        seen.add(norm)
+        info = info or measure_folder(path)
+        if not info.get("bytes") and not info.get("files"):
+            return
+        days = None
+        if info.get("newest"):
+            days = round((now - float(info["newest"])) / 86400.0, 1)
+        deletable = (safety or "check") != "danger"
+        items.append({
+            "id": "",
+            "path": path,
+            "label": label,
+            "kind": kind,
+            "safety": safety,
+            "safety_label": DEV_SAFETY_LABELS.get(safety, safety),
+            "note": note or "",
+            "bytes": int(info.get("bytes") or 0),
+            "size_human": human_bytes(info.get("bytes") or 0),
+            "files": int(info.get("files") or 0),
+            "modified_at": _fmt_mtime(info.get("newest")),
+            "days_old": days,
+            "age": human_age(days),
+            "truncated": bool(info.get("truncated")),
+            "deletable": bool(deletable),
+            "blocked_reason": "" if deletable else (note or "지우지 않는 항목입니다."),
+        })
+
+    for base_var, parts, label, safety, note in DEV_KNOWN_SPECS:
+        _add(dev_spec_path(base_var, parts, env), label, safety, note, "known")
+
+    roots = []
+    truncated = False
+    if deep:
+        roots = dev_scan_roots(env)
+        found, truncated = _walk_dev_caches(roots, budget=walk_budget)
+        for one in found:
+            low = str(one.get("name") or "").lower()
+            safety, note = DEV_CACHE_NAMES.get(low, ("check", ""))
+            info = measure_folder(one["path"])
+            if low in (".venv", "venv"):
+                try:
+                    has_cfg = os.path.exists(os.path.join(one["path"], "pyvenv.cfg"))
+                except OSError:
+                    has_cfg = False
+                if not has_cfg:
+                    continue          # 진짜 가상환경이 아니면 건드리지 않는다
+                newest = float(info.get("newest") or 0)
+                if newest and (now - newest) < DEV_OLD_VENV_DAYS * 86400:
+                    continue          # 요즘도 쓰는 가상환경은 올리지 않는다
+                days = round((now - newest) / 86400.0, 1) if newest else None
+                note = "오래 쓰지 않은 가상환경입니다(마지막 사용 %s)." % human_age(days)
+            _add(one["path"], "%s (프로젝트 안)" % one["name"], safety, note, "project",
+                 info=info)
+
+    items.sort(key=lambda it: (-int(it["bytes"]), str(it["path"]).lower()))
+    if min_bytes:
+        items = [it for it in items if int(it["bytes"]) >= int(min_bytes)]
+    total = int(sum(int(it["bytes"]) for it in items))
+    for index, it in enumerate(items):
+        it["id"] = "dev%d" % (index + 1)
+    return {
+        "status": "ok",
+        "scanned_at": now_local_iso(),
+        "roots": roots,
+        "deep": bool(deep),
+        "truncated": bool(truncated or over_budget["value"]),
+        "seconds": round(time.time() - started, 1),
+        "count": len(items),
+        "total_bytes": total,
+        "total_human": human_bytes(total),
+        "items": items[:int(max_items)],
+        "safety_labels": dict(DEV_SAFETY_LABELS),
+    }
+
+
+def _has_drive(path):
+    """'C:\\...' 처럼 드라이브가 붙은 경로인지(윈도우 경로 판정용)."""
+    try:
+        return bool(ntpath.splitdrive(str(path or ""))[0])
+    except Exception:
+        return False
+
+
+def is_dev_clean_path(path, env=None):
+    """(허용여부, 이유). 개발·AI 찌꺼기로 정해 둔 자리만 지울 수 있다."""
+    env = os.environ if env is None else env
+    norm = win_norm(expand_win_vars(str(path or ""), env))
+    if not norm:
+        return False, "경로가 비어 있습니다."
+    if ".git" in [p for p in norm.split("\\") if p]:
+        return False, ".git 폴더는 지울 수 없습니다."
+    for base_var, parts, _label, safety, note in DEV_KNOWN_SPECS:
+        root = dev_spec_path(base_var, parts, env)
+        rn = win_norm(root)
+        if rn and _is_under(norm, rn):
+            if safety == "danger":
+                return False, note or "프로그램 본체라 지울 수 없습니다."
+            return True, ""
+    segments = [p for p in norm.split("\\") if p]
+    target_idx = None
+    for index in range(len(segments) - 1, 2, -1):
+        if segments[index] in DEV_CACHE_NAMES:
+            target_idx = index
+            break
+    if target_idx is None:
+        return False, "개발·AI 찌꺼기로 정해 둔 폴더가 아닙니다."
+    leaf = segments[target_idx]
+    grade = DEV_CACHE_NAMES.get(leaf)
+    if not grade:
+        return False, "개발·AI 찌꺼기로 정해 둔 폴더가 아닙니다."
+    if grade[0] == "danger":
+        return False, grade[1] or "지우지 않는 폴더입니다."
+    if len(segments) < 4:
+        return False, "너무 상위 폴더는 통째로 지울 수 없습니다."
+    lead = "\\" if norm.startswith("\\") else ""
+    target_norm = lead + "\\".join(segments[:target_idx + 1])
+    roots = dev_scan_roots(env)
+    if not any(_is_under(target_norm, win_norm(r)) for r in roots):
+        return False, "프로젝트(사용자) 폴더 안이 아니라 지울 수 없습니다."
+    if leaf in (".venv", "venv"):
+        venv_dir = path if target_idx == len(segments) - 1 else target_norm
+        try:
+            real = tidy_path(venv_dir, env)
+            if not os.path.exists(os.path.join(real, "pyvenv.cfg")):
+                return False, "가상환경(pyvenv.cfg)이 확인되지 않아 지울 수 없습니다."
+        except OSError:
+            return False, "가상환경인지 확인하지 못했습니다."
+    return True, ""
+
+
+def _remove_path(path, mode="recycle", is_dir=None, timeout=None):
+    """한 경로를 휴지통으로 옮기거나(mode=recycle) 바로 지운다(mode=purge)."""
+    if is_dir is None:
+        try:
+            is_dir = os.path.isdir(path)
+        except OSError:
+            is_dir = False
+    if mode == "purge":
+        try:
+            if is_dir:
+                shutil.rmtree(path, ignore_errors=False)
+            else:
+                os.remove(path)
+        except Exception as exc:
+            if os.path.exists(path):
+                return False, str(exc)[:200]
+        return True, ""
+    parsed, err = _recycle_via_powershell(
+        [{"id": "1", "path": path, "is_dir": bool(is_dir)}], timeout=timeout)
+    ok, message = parsed.get("1", (False, err)) if parsed else (False, err)
+    try:
+        still = os.path.exists(path)
+    except OSError:
+        still = False
+    if still:
+        return False, (message or err or "지우지 못했습니다(사용 중일 수 있음).")[:200]
+    return True, ""
+
+
+def clean_dev_leftovers(paths, mode="recycle", dry_run=False, env=None,
+                        protect_extra=(), progress=None):
+    """고른 개발·AI 찌꺼기 폴더를 통째로 정리한다(폴더 자체를 지운다)."""
+    if mode not in ("recycle", "purge"):
+        mode = "recycle"
+    results = []
+    for raw in paths or []:
+        path = tidy_path(str(raw or ""), env)
+        one = {"path": path, "mode": mode, "status": "skipped", "message": "",
+               "bytes": 0, "freed_bytes": 0, "freed_human": "0 B"}
+        allowed, reason = is_dev_clean_path(path, env)
+        if allowed and (IS_WINDOWS or _has_drive(path)):
+            ok2, reason2, _norm = check_deletable(path, protect_extra=protect_extra,
+                                                  env=env, check_exists=True)
+            if not ok2:
+                allowed, reason = False, reason2
+        if not allowed:
+            one["message"] = reason or "안전장치에 걸려 건너뜁니다."
+            results.append(one)
+            if progress:
+                try:
+                    progress(one)
+                except Exception:
+                    pass
+            continue
+        info = measure_folder(path)
+        one["bytes"] = int(info.get("bytes") or 0)
+        if dry_run:
+            one["status"] = "done"
+            one["freed_bytes"] = one["bytes"]
+            one["freed_human"] = human_bytes(one["bytes"])
+            one["message"] = "[시험 실행] %s 를 지울 예정이었습니다." % one["freed_human"]
+        else:
+            ok, message = _remove_path(path, mode=mode, is_dir=True)
+            if ok:
+                one["status"] = "done"
+                one["freed_bytes"] = one["bytes"]
+                one["freed_human"] = human_bytes(one["bytes"])
+                one["message"] = "%s 정리했습니다." % one["freed_human"]
+            else:
+                one["status"] = "failed"
+                one["message"] = message or "지우지 못했습니다."
+        results.append(one)
+        if progress:
+            try:
+                progress(one)
+            except Exception:
+                pass
+    freed = int(sum(int(r.get("freed_bytes") or 0) for r in results))
+    deleted = len([r for r in results if r.get("status") == "done"])
+    failed = len([r for r in results if r.get("status") == "failed"])
+    return {
+        "executed_at": now_local_iso(),
+        "mode": mode,
+        "folders": len(results),
+        "deleted_count": deleted,
+        "failed_count": failed,
+        "freed_bytes": freed,
+        "freed_human": human_bytes(freed),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 중복 파일 · 옛날 설치파일 (v1.0.3)
+#
+#   이름에 (1)·복사본이 붙었다는 것만으로 중복이라고 하지 않는다.
+#   크기와 SHA256 해시가 실제로 같을 때만 '같은 파일'로 묶는다.
+# ---------------------------------------------------------------------------
+
+COPY_MARKER_RE = re.compile(r"(\(\d+\)|\[\d+\]|-\s*(복사본|copy|사본)|_\d+$|\bcopy\b)",
+                            re.IGNORECASE)
+
+DUP_SKIP_WALK_NAMES = frozenset((
+    "$recycle.bin", "system volume information", "windows", "program files",
+    "program files (x86)", "programdata", "appdata", ".git", ".svn", ".hg",
+    "node_modules", "google 드라이브", "google drive", "내 드라이브", "my drive",
+))
+
+
+def duplicate_root_candidates(env=None):
+    """중복·설치파일을 찾아볼 자리(있는지와 상관없이 정해 둔 이름 그대로)."""
+    env = os.environ if env is None else env
+    prof = user_profile(env)
+    if not prof:
+        return []
+    cands = [join_path(prof, name) for name in ("Downloads", "Desktop", "Documents")]
+    cands += [join_path(prof, "OneDrive", name)
+              for name in ("Downloads", "Desktop", "Documents")]
+    out = []
+    seen = set()
+    for path in cands:
+        key = win_norm(path)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(path)
+    return out
+
+
+def duplicate_roots(env=None):
+    """중복·설치파일을 찾아볼 자리(사용자의 다운로드·바탕 화면·문서)."""
+    out = []
+    for path in duplicate_root_candidates(env):
+        try:
+            if os.path.isdir(path):
+                out.append(path)
+        except OSError:
+            continue
+    return out
+
+
+def _is_cloud_placeholder(st):
+    """OneDrive 같은 구름 전용 파일인지(읽으면 그제서야 내려받는 파일)."""
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    return bool(attrs & (0x1000 | 0x400000))   # OFFLINE | RECALL_ON_DATA_ACCESS
+
+
+def _collect_files(roots, budget=DUP_BUDGET_SECONDS, min_bytes=1):
+    """(파일 목록, 시간이 모자랐는지) — 바로가기는 따라가지 않는다."""
+    started = time.time()
+    files = []
+    truncated = False
+    for root in roots or []:
+        if truncated and time.time() - started > budget:
+            break
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True,
+                                                    onerror=lambda e: None):
+            if time.time() - started > budget:
+                truncated = True
+                break
+            keep = []
+            for name in dirnames:
+                full = os.path.join(dirpath, name)
+                if name.lower() in DUP_SKIP_WALK_NAMES:
+                    continue
+                try:
+                    if os.path.islink(full):
+                        continue
+                except OSError:
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    if os.path.islink(full):
+                        continue
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                size = int(st.st_size)
+                if size < max(1, int(min_bytes)):
+                    continue
+                if _is_cloud_placeholder(st):
+                    continue
+                files.append({"path": full, "name": name, "size": size,
+                              "mtime": float(st.st_mtime)})
+                if len(files) >= DUP_MAX_FILES:
+                    truncated = True
+                    break
+            if len(files) >= DUP_MAX_FILES:
+                break
+    return files, truncated
+
+
+def file_sha256(path, max_seconds=None):
+    """파일의 SHA256(읽을 수 없으면 빈 문자열)."""
+    digest = hashlib.sha256()
+    started = time.time()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                if max_seconds and time.time() - started > max_seconds:
+                    return ""
+                chunk = f.read(DUP_HASH_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except Exception:
+        return ""
+    return digest.hexdigest()
+
+
+def _copy_marker_rank(name):
+    return 1 if COPY_MARKER_RE.search(str(name or "")) else 0
+
+
+def _file_entry(f, reason=""):
+    days = None
+    if f.get("mtime"):
+        days = round((time.time() - float(f["mtime"])) / 86400.0, 1)
+    size = int(f.get("size") or 0)
+    return {"id": "", "path": f.get("path"), "name": f.get("name"),
+            "size_bytes": size, "size_human": human_bytes(size),
+            "modified_at": _fmt_mtime(f.get("mtime")), "days_old": days,
+            "age": human_age(days), "reason": reason}
+
+
+def _duplicate_groups(files, min_bytes=DUP_MIN_BYTES, budget=DUP_BUDGET_SECONDS):
+    """크기와 SHA256 이 모두 같은 파일만 묶는다(이름만 비슷한 것은 묶지 않는다)."""
+    started = time.time()
+    by_size = {}
+    for f in files or []:
+        if int(f.get("size") or 0) < int(min_bytes):
+            continue
+        by_size.setdefault(int(f["size"]), []).append(f)
+    groups = []
+    for size in sorted(by_size, reverse=True):
+        bucket = by_size[size]
+        if len(bucket) < 2:
+            continue
+        if time.time() - started > budget:
+            break
+        by_hash = {}
+        for f in bucket:
+            digest = file_sha256(f["path"])
+            if not digest:
+                continue
+            by_hash.setdefault(digest, []).append(f)
+        for digest, same in by_hash.items():
+            if len(same) < 2:
+                continue
+            same = sorted(same, key=lambda x: (_copy_marker_rank(x["name"]),
+                                               float(x.get("mtime") or 0),
+                                               len(str(x["name"]))))
+            keep = same[0]
+            copies = same[1:]
+            groups.append({
+                "id": "",
+                "hash": digest,
+                "size_bytes": size,
+                "size_human": human_bytes(size),
+                "keep": _file_entry(keep, reason="원본으로 둡니다"),
+                "copies": [_file_entry(c, reason="원본과 내용이 같은 파일")
+                           for c in copies],
+                "copies_count": len(copies),
+                "wasted_bytes": size * len(copies),
+                "wasted_human": human_bytes(size * len(copies)),
+            })
+    groups.sort(key=lambda g: -int(g["wasted_bytes"]))
+    for index, group in enumerate(groups):
+        group["id"] = "dup%d" % (index + 1)
+        for j, copy in enumerate(group["copies"]):
+            copy["id"] = "%s-c%d" % (group["id"], j + 1)
+    return groups
+
+
+def _old_installer_items(files, days=OLD_INSTALLER_DAYS):
+    """30일 넘게 쓰지 않은 설치·압축 파일(.exe .msi .apk .zip .7z)."""
+    cutoff = time.time() - float(days) * 86400.0
+    items = []
+    for f in files or []:
+        name = str(f.get("name") or "")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in OLD_INSTALLER_EXTS:
+            continue
+        if float(f.get("mtime") or 0) > cutoff:
+            continue
+        entry = _file_entry(f, reason="%d일 넘게 쓰지 않은 설치·압축 파일" % int(days))
+        entry["ext"] = ext
+        items.append(entry)
+    items.sort(key=lambda x: -int(x["size_bytes"]))
+    for index, item in enumerate(items):
+        item["id"] = "old%d" % (index + 1)
+    return items
+
+
+def duplicate_and_installers(env=None, roots=None, min_bytes=DUP_MIN_BYTES,
+                            days=OLD_INSTALLER_DAYS, budget=DUP_BUDGET_SECONDS,
+                            max_groups=50, max_installers=60):
+    """중복 사본과 옛날 설치파일을 한 번에 찾는다."""
+    env = os.environ if env is None else env
+    roots = duplicate_roots(env) if roots is None else list(roots)
+    files, truncated = _collect_files(roots, budget=budget)
+    groups = _duplicate_groups(files, min_bytes=min_bytes, budget=budget)
+    installers = _old_installer_items(files, days=days)
+    wasted = int(sum(int(g.get("wasted_bytes") or 0) for g in groups))
+    inst_bytes = int(sum(int(i.get("size_bytes") or 0) for i in installers))
+    return {
+        "status": "ok",
+        "scanned_at": now_local_iso(),
+        "roots": roots,
+        "scanned_files": len(files),
+        "truncated": bool(truncated),
+        "bytes_scanned": int(sum(int(f.get("size") or 0) for f in files)),
+        "days": int(days),
+        "min_bytes": int(min_bytes),
+        "extensions": list(OLD_INSTALLER_EXTS),
+        "duplicates": {
+            "groups": groups[:int(max_groups)],
+            "group_count": len(groups),
+            "copies_count": int(sum(len(g.get("copies") or []) for g in groups)),
+            "total_wasted_bytes": wasted,
+            "total_wasted_human": human_bytes(wasted),
+        },
+        "old_installers": {
+            "items": installers[:int(max_installers)],
+            "count": len(installers),
+            "total_bytes": inst_bytes,
+            "total_human": human_bytes(inst_bytes),
+        },
+        "reclaimable_bytes": wasted + inst_bytes,
+        "reclaimable_human": human_bytes(wasted + inst_bytes),
+    }
+
+
+def is_duplicate_clean_path(path, env=None):
+    """(허용여부, 이유). 다운로드·바탕 화면·문서 안의 파일만 지울 수 있다."""
+    env = os.environ if env is None else env
+    norm = win_norm(expand_win_vars(str(path or ""), env))
+    if not norm:
+        return False, "경로가 비어 있습니다."
+    if ".git" in [p for p in norm.split("\\") if p]:
+        return False, ".git 폴더는 지울 수 없습니다."
+    for root in duplicate_root_candidates(env):
+        rn = win_norm(root)
+        if rn and norm != rn and _is_under(norm, rn):
+            return True, ""
+    return False, "다운로드·바탕 화면·문서 폴더 안의 파일만 지울 수 있습니다."
+
+
+def _has_identical_copy(path, roots, budget=DUP_VERIFY_BUDGET_SECONDS):
+    """(확인여부, 이유). 같은 크기·같은 SHA256 파일이 실제로 더 있는지 다시 확인한다."""
+    try:
+        size = int(os.path.getsize(path))
+    except OSError:
+        return False, "파일을 읽을 수 없습니다."
+    digest = file_sha256(path)
+    if not digest:
+        return False, "해시를 계산하지 못했습니다."
+    started = time.time()
+    for root in roots or []:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True,
+                                                    onerror=lambda e: None):
+            if time.time() - started > budget:
+                return False, "시간이 모자라 중복 여부를 확인하지 못했습니다."
+            dirnames[:] = [d for d in dirnames if d.lower() not in DUP_SKIP_WALK_NAMES]
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                if os.path.normcase(os.path.abspath(full)) == os.path.normcase(os.path.abspath(path)):
+                    continue
+                try:
+                    if os.path.islink(full) or int(os.path.getsize(full)) != size:
+                        continue
+                except OSError:
+                    continue
+                if file_sha256(full) == digest:
+                    return True, ""
+    return False, "같은 내용의 다른 파일이 확인되지 않아 지우지 않습니다(중복이 아닐 수 있음)."
+
+
+def clean_duplicate_files(paths, mode="recycle", dry_run=False, env=None,
+                         verify=False, protect_extra=(), progress=None, roots=None):
+    """고른 중복 사본·옛날 설치파일을 휴지통으로 옮기거나 지운다."""
+    if mode not in ("recycle", "purge"):
+        mode = "recycle"
+    env = os.environ if env is None else env
+    if roots is None:
+        roots = duplicate_roots(env)
+    results = []
+    for raw in paths or []:
+        path = tidy_path(str(raw or ""), env)
+        one = {"path": path, "mode": mode, "status": "skipped", "message": "",
+               "bytes": 0, "freed_bytes": 0, "freed_human": "0 B"}
+        allowed, reason = is_duplicate_clean_path(path, env)
+        if allowed and (IS_WINDOWS or _has_drive(path)):
+            ok2, reason2, _norm = check_deletable(path, protect_extra=protect_extra,
+                                                  env=env, check_exists=True)
+            if not ok2:
+                allowed, reason = False, reason2
+        if allowed:
+            try:
+                if not os.path.isfile(path):
+                    allowed, reason = False, "파일이 아닙니다."
+            except OSError:
+                allowed, reason = False, "파일을 확인하지 못했습니다."
+        if allowed and verify:
+            okv, why = _has_identical_copy(path, roots)
+            if not okv:
+                allowed, reason = False, why
+        if not allowed:
+            one["message"] = reason or "안전장치에 걸려 건너뜁니다."
+            results.append(one)
+            if progress:
+                try:
+                    progress(one)
+                except Exception:
+                    pass
+            continue
+        try:
+            size = int(os.path.getsize(path))
+        except OSError:
+            size = 0
+        one["bytes"] = size
+        if dry_run:
+            one["status"] = "done"
+            one["freed_bytes"] = size
+            one["freed_human"] = human_bytes(size)
+            one["message"] = "[시험 실행] %s 를 지울 예정이었습니다." % one["freed_human"]
+        else:
+            ok, message = _remove_path(path, mode=mode, is_dir=False)
+            if ok:
+                one["status"] = "done"
+                one["freed_bytes"] = size
+                one["freed_human"] = human_bytes(size)
+                one["message"] = "%s 정리했습니다." % one["freed_human"]
+            else:
+                one["status"] = "failed"
+                one["message"] = message or "지우지 못했습니다."
+        results.append(one)
+        if progress:
+            try:
+                progress(one)
+            except Exception:
+                pass
+    freed = int(sum(int(r.get("freed_bytes") or 0) for r in results))
+    deleted = len([r for r in results if r.get("status") == "done"])
+    failed = len([r for r in results if r.get("status") == "failed"])
+    return {
+        "executed_at": now_local_iso(),
+        "mode": mode,
+        "files": len(results),
+        "deleted_count": deleted,
+        "failed_count": failed,
+        "freed_bytes": freed,
+        "freed_human": human_bytes(freed),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# RAM 쾌적화 (v1.0.3)
+#
+#   지금 RAM 사용률과 남은 메모리를 보여 주고, 버튼 한 번으로
+#   브라우저·프로그램 캐시 비우기 + 프로세스 워킹셋 정리(EmptyWorkingSet)를 한다.
+#   프로세스를 끝내는 일은 사용자가 따로 고른 것만 하고, 핵심 프로세스 25+종은 그대로 막는다.
+# ---------------------------------------------------------------------------
+
+ALL_PROCESS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+try {
+  $list = @()
+  foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+    $mem = 0
+    try { $mem = [math]::Round(([double]$p.WorkingSet64 / 1MB), 1) } catch {}
+    $list += [pscustomobject]@{ name = [string]$p.ProcessName; pid = [int]$p.Id; mem_mb = $mem }
+  }
+  $result = [pscustomobject]@{ ok = $true; items = $list; message = '' }
+} catch {
+  $result = [pscustomobject]@{ ok = $false; items = @(); message = [string]$_.Exception.Message }
+}
+$json = ConvertTo-Json -InputObject $result -Depth 4 -Compress
+[System.IO.File]::WriteAllText('{OUT}', $json, (New-Object System.Text.UTF8Encoding($false)))
+"""
+
+
+def ram_status():
+    """지금 RAM 사용률·사용 가능 메모리."""
+    info = {"total_bytes": 0, "available_bytes": 0, "used_bytes": 0,
+            "percent_used": 0.0, "source": "", "checked_at": now_local_iso()}
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            mem = MEMORYSTATUSEX()
+            mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                total = int(mem.ullTotalPhys)
+                avail = int(mem.ullAvailPhys)
+                info.update({"total_bytes": total, "available_bytes": avail,
+                             "used_bytes": max(0, total - avail),
+                             "percent_used": float(mem.dwMemoryLoad),
+                             "source": "GlobalMemoryStatusEx"})
+        except Exception as exc:
+            info["error"] = str(exc)[:200]
+    if not info["total_bytes"]:
+        total = 0
+        avail = 0
+        try:
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        total = int(line.split()[1]) * 1024
+                    elif line.startswith("MemAvailable:"):
+                        avail = int(line.split()[1]) * 1024
+        except Exception:
+            total = 0
+        if total:
+            info.update({"total_bytes": total, "available_bytes": avail,
+                         "used_bytes": max(0, total - avail),
+                         "percent_used": round(max(0, total - avail) * 100.0 / total, 1),
+                         "source": "meminfo"})
+    for key in ("total", "available", "used"):
+        info[key + "_human"] = human_bytes(info.get(key + "_bytes") or 0)
+    info["status"] = "ok" if info["total_bytes"] else "unsupported"
+    info["free_percent"] = (round(float(info["available_bytes"]) * 100.0 / info["total_bytes"], 1)
+                            if info["total_bytes"] else 0.0)
+    return info
+
+
+def get_all_processes(timeout=90):
+    """이름·PID·메모리 목록(워킹셋 정리 대상 고르기용)."""
+    if not IS_WINDOWS:
+        return {"status": "unsupported", "items": [], "note": "Windows 전용"}
+    data, err = run_ps_json(ALL_PROCESS_SCRIPT, timeout=timeout)
+    if data is None:
+        return {"status": "error", "items": [], "error": err}
+    if not data.get("ok"):
+        return {"status": "error", "items": [], "error": data.get("message", "")}
+    items = []
+    for row in _as_list(data.get("items")):
+        try:
+            pid = int(row.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        items.append({"name": str(row.get("name") or ""), "pid": pid,
+                      "mem_mb": float(row.get("mem_mb") or 0)})
+    return {"status": "ok", "items": items, "count": len(items)}
+
+
+def empty_working_sets(pids, dry_run=False):
+    """프로세스 워킹셋 정리(psapi.EmptyWorkingSet). 실패는 예외 없이 건너뛴다."""
+    wanted = []
+    for raw in pids or []:
+        try:
+            wanted.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    result = {"status": "skipped", "attempted": 0, "succeeded": 0, "failed": 0,
+              "skipped_protected": 0, "message": "", "errors": []}
+    # 핵심 PID(0·4)와 이 프로그램 자신은 무슨 일이 있어도 건드리지 않는다.
+    safe_pids = []
+    for pid in wanted:
+        if pid in PROTECTED_PIDS or pid == os.getpid():
+            result["skipped_protected"] += 1
+            continue
+        safe_pids.append(pid)
+    wanted = safe_pids
+    if dry_run:
+        result["status"] = "done"
+        result["attempted"] = len(wanted)
+        result["message"] = "[시험 실행] 프로세스 %d개의 워킹셋을 정리할 예정이었습니다." % len(wanted)
+        return result
+    if not IS_WINDOWS:
+        result["message"] = "Windows 전용 기능이라 건너뜁니다."
+        return result
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception as exc:
+        result["message"] = "ctypes를 쓸 수 없습니다: %s" % exc
+        return result
+    try:
+        psapi = ctypes.WinDLL("psapi")
+        kernel32 = ctypes.WinDLL("kernel32")
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except Exception as exc:
+        result["message"] = "Windows 메모리 함수를 준비하지 못했습니다: %s" % str(exc)[:200]
+        return result
+    for pid in wanted:
+        handle = None
+        for access in (0x0100 | 0x0400, 0x0100 | 0x1000):
+            try:
+                handle = kernel32.OpenProcess(access, False, int(pid))
+            except Exception:
+                handle = None
+            if handle:
+                break
+        if not handle:
+            result["failed"] += 1
+            continue
+        try:
+            ok = bool(psapi.EmptyWorkingSet(handle))
+        except Exception as exc:
+            ok = False
+            if len(result["errors"]) < 5:
+                result["errors"].append("%s: %s" % (pid, str(exc)[:80]))
+        finally:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+        result["attempted"] += 1
+        if ok:
+            result["succeeded"] += 1
+        else:
+            result["failed"] += 1
+    result["status"] = "done"
+    result["message"] = "워킹셋 정리: 성공 %d개 · 실패 %d개 · 건너뜀(핵심) %d개" % (
+        result["succeeded"], result["failed"], result["skipped_protected"])
+    return result
+
+
+def ram_boost_candidates(env=None, limit=RAM_CANDIDATE_LIMIT,
+                         min_mb=RAM_CANDIDATE_MIN_MB, procs=None):
+    """메모리를 많이 쓰는 '비핵심' 프로그램 후보(사용자가 골라야만 끝낸다)."""
+    env = os.environ if env is None else env
+    data = procs if procs is not None else get_all_processes()
+    out = []
+    for row in data.get("items") or []:
+        name = str(row.get("name") or "")
+        pid = row.get("pid")
+        mem = float(row.get("mem_mb") or 0)
+        if mem < float(min_mb):
+            continue
+        if is_protected_process(name, pid, env)[0]:
+            continue
+        out.append({"name": name, "pid": pid, "mem_mb": mem,
+                    "mem_human": "%.0f MB" % mem})
+    out.sort(key=lambda x: -float(x["mem_mb"]))
+    return out[:int(limit)]
+
+
+def ram_boost(clear_cache=True, kill_pids=None, dry_run=False, env=None, progress=None):
+    """원클릭 RAM 쾌적화. 실행 전후 사용 가능 메모리를 그대로 보여 준다."""
+    env = os.environ if env is None else env
+    if progress:
+        try:
+            progress("지금 RAM 상태를 확인하는 중…")
+        except Exception:
+            pass
+    before = ram_status()
+    cache_summary = None
+    steps = []
+    if clear_cache:
+        targets = [t for t in scan_temp_targets(env)
+                   if t.get("kind") == "cache" and t.get("cleanable")]
+        if targets:
+            cache_summary = clean_temp_targets([t["path"] for t in targets], mode="purge",
+                                               dry_run=dry_run, env=env)
+            steps.append({"step": "cache",
+                          "ok": True,
+                          "message": "브라우저·프로그램 캐시 %d곳에서 %s 정리"
+                                     % (int(cache_summary.get("folders") or 0),
+                                        cache_summary.get("freed_human") or "0 B")})
+        else:
+            steps.append({"step": "cache", "ok": True, "message": "비울 캐시가 없습니다."})
+    procs = get_all_processes()
+    pids = []
+    for row in procs.get("items") or []:
+        pid = row.get("pid")
+        if is_protected_process(row.get("name"), pid, env)[0]:
+            continue
+        try:
+            pids.append(int(pid))
+        except (TypeError, ValueError):
+            continue
+    working = empty_working_sets(pids, dry_run=dry_run)
+    steps.append({"step": "working_set", "ok": working.get("status") == "done",
+                  "message": working.get("message") or ""})
+    killed = []
+    for raw in kill_pids or []:
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        info = pid_info(pid) or {}
+        name = str(info.get("name") or "")
+        one = kill_process(pid, name, dry_run=dry_run, env=env)
+        killed.append({"pid": pid, "name": name or "(이름 확인 안 됨)",
+                       "status": one.get("status"), "message": one.get("message")})
+    if not dry_run:
+        time.sleep(1.2)          # 윈도우가 메모리를 정리할 시간을 잠깐 준다
+    after = ram_status()
+    freed = int(after.get("available_bytes") or 0) - int(before.get("available_bytes") or 0)
+    bits = ["RAM 사용률 %.0f%% → %.0f%%" % (float(before.get("percent_used") or 0),
+                                          float(after.get("percent_used") or 0)),
+            "사용 가능 %s → %s" % (before.get("available_human") or "-",
+                                 after.get("available_human") or "-")]
+    if freed > 0:
+        bits.append("%s 늘었습니다" % human_bytes(freed))
+    else:
+        bits.append("늘어난 여유는 없습니다(이미 충분하거나 다른 프로그램이 다시 씀)")
+    if cache_summary and int(cache_summary.get("freed_bytes") or 0):
+        bits.append("캐시 %s 정리" % cache_summary.get("freed_human"))
+    if int(working.get("succeeded") or 0):
+        bits.append("워킹셋 %d개 정리" % int(working.get("succeeded") or 0))
+    done_kills = [k for k in killed if k.get("status") == "done"]
+    if done_kills:
+        bits.append("프로그램 %d개 종료" % len(done_kills))
+    return {
+        "status": "done",
+        "executed_at": now_local_iso(),
+        "mode": "dry_run" if dry_run else "boost",
+        "before": before,
+        "after": after,
+        "freed_bytes": freed,
+        "freed_human": human_bytes(freed) if freed > 0 else "0 B",
+        "cache": cache_summary,
+        "working_set": working,
+        "killed": killed,
+        "steps": steps,
+        "message": " · ".join(bits),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 응급 복구 (DNS 초기화 · 탐색기 재시작 · 시스템 파일 검사)
 # ---------------------------------------------------------------------------
 
@@ -2928,7 +4058,7 @@ def check_environment():
 
 
 def build_report(share_dir=None, program_dir=None, progress=None,
-                 include_processes=True, include_events=True):
+                 include_processes=True, include_events=True, include_leftovers=True):
     started = time.time()
     warnings = []
     roots, skipped_roots = scan_roots_limited(share_dir)
@@ -2955,6 +4085,62 @@ def build_report(share_dir=None, program_dir=None, progress=None,
     big_folders = list_top_folders(sizes, roots, share_dir, program_dir)
     hotspots = collect_hotspots(sizes, share_dir=share_dir, program_dir=program_dir)
     large = old_large_files(tree["large_files"], share_dir=share_dir, program_dir=program_dir)
+
+    # v1.0.3 — 개발·AI 찌꺼기 / 중복·설치파일 / RAM 상태도 보고서에 담는다.
+    if include_leftovers:
+        if progress:
+            try:
+                progress("개발·AI 찌꺼기를 찾는 중…")
+            except Exception:
+                pass
+        dev = dev_leftover_items()
+    else:
+        dev = {"status": "skipped", "items": []}
+    dev_block = {
+        "status": dev.get("status"),
+        "scanned_at": dev.get("scanned_at"),
+        "count": dev.get("count"),
+        "total_bytes": dev.get("total_bytes"),
+        "total_human": dev.get("total_human"),
+        "truncated": dev.get("truncated"),
+        "min_bytes": DEV_REPORT_MIN_BYTES,
+        "roots": dev.get("roots") or [],
+        "safety_labels": DEV_SAFETY_LABELS,
+        "items": [
+            {"id": it.get("id"), "label": it.get("label"), "path": it.get("path"),
+             "bytes": it.get("bytes"), "size_human": it.get("size_human"),
+             "files": it.get("files"), "safety": it.get("safety"),
+             "safety_label": it.get("safety_label"),
+             "modified_at": it.get("modified_at"), "age": it.get("age"),
+             "note": it.get("note"), "kind": it.get("kind"),
+             "deletable": it.get("deletable")}
+            for it in (dev.get("items") or [])
+            if int(it.get("bytes") or 0) >= DEV_REPORT_MIN_BYTES
+        ][:DEV_REPORT_TOP],
+    }
+
+    if include_leftovers:
+        if progress:
+            try:
+                progress("중복 파일·옛날 설치파일을 찾는 중…")
+            except Exception:
+                pass
+        dup = duplicate_and_installers(budget=45.0, max_groups=15, max_installers=20)
+    else:
+        dup = {"status": "skipped"}
+    dup_block = {
+        "status": dup.get("status"),
+        "scanned_at": dup.get("scanned_at"),
+        "roots": dup.get("roots"),
+        "scanned_files": dup.get("scanned_files"),
+        "truncated": dup.get("truncated"),
+        "days": dup.get("days"),
+        "reclaimable_bytes": dup.get("reclaimable_bytes"),
+        "reclaimable_human": dup.get("reclaimable_human"),
+        "duplicates": dup.get("duplicates"),
+        "old_installers": dup.get("old_installers"),
+    }
+    memory = ram_status()
 
     if progress:
         try:
@@ -2999,6 +4185,9 @@ def build_report(share_dir=None, program_dir=None, progress=None,
         "big_folders": big_folders,
         "hotspots": hotspots,
         "old_large_files": large,
+        "dev_ai_leftovers": dev_block,
+        "duplicate_and_installers": dup_block,
+        "memory": memory,
         "processes": processes,
         "startup": startup,
         "event_errors_7d": events,
@@ -3347,7 +4536,8 @@ def write_result_file(result, share_dir, command=None):
 #   ]
 # ---------------------------------------------------------------------------
 
-ACTION_TYPES = ("clean_temp", "disable_startup", "enable_startup", "kill_process", "flush_dns")
+ACTION_TYPES = ("clean_temp", "disable_startup", "enable_startup", "kill_process", "flush_dns",
+                "clean_dev_cache", "clean_duplicates", "ram_boost")
 ACTION_MAX = 50
 
 ACTION_TYPE_LABELS = {
@@ -3356,6 +4546,9 @@ ACTION_TYPE_LABELS = {
     "enable_startup": "시작 프로그램 다시 켜기",
     "kill_process": "프로세스 끝내기",
     "flush_dns": "인터넷 DNS 캐시 비우기",
+    "clean_dev_cache": "개발·AI 찌꺼기 정리",
+    "clean_duplicates": "중복·옛날 설치파일 정리",
+    "ram_boost": "RAM 쾌적화",
 }
 
 
@@ -3527,6 +4720,87 @@ def normalize_action(entry, index=0, env=None):
         action["detail"] = "%s (PID %d)" % (name, pid)
         return action
 
+    # v1.0.3 — 개발·AI 찌꺼기 / 중복·설치파일 / RAM 쾌적화
+    if kind == "clean_dev_cache":
+        mode = str(entry.get("mode") or entry.get("방식") or "recycle").strip().lower()
+        if mode in ("purge", "delete", "지우기", "바로", "permanent"):
+            mode = "purge"
+        else:
+            mode = "recycle"
+        bucket = str(entry.get("safety") or entry.get("grade") or entry.get("등급") or "").strip().lower()
+        if bucket in ("안전", "safe", "안전한"):
+            bucket = "safe"
+        elif bucket in ("주의", "check", "확인"):
+            bucket = "check"
+        else:
+            bucket = "safe"          # 등급을 안 적으면 안전 등급만
+        paths = _action_paths(entry)
+        accepted = []
+        rejected = []
+        for path in paths:
+            ok, _why = is_dev_clean_path(path, env)
+            if ok:
+                accepted.append(path)
+            else:
+                rejected.append(path)
+        action["params"] = {"mode": mode, "paths": accepted, "safety": bucket}
+        action["safety"] = "safe" if mode == "recycle" else "check"
+        label = "휴지통으로" if mode == "recycle" else "바로 지우기"
+        if accepted:
+            action["detail"] = "대상 %d곳 · %s" % (len(accepted), label)
+        else:
+            action["detail"] = "%s 등급 개발·AI 캐시 전체 · %s" % (
+                DEV_SAFETY_LABELS.get(bucket, bucket), label)
+        if rejected:
+            action["detail"] += " (정해 둔 자리가 아닌 %d곳은 제외)" % len(rejected)
+        if paths and not accepted:
+            action["blocked_reason"] = "개발·AI 찌꺼기로 정해 둔 폴더가 아니라 실행하지 않습니다."
+            return action
+        action["executable"] = True
+        return action
+
+    if kind == "clean_duplicates":
+        mode = str(entry.get("mode") or entry.get("방식") or "recycle").strip().lower()
+        if mode in ("purge", "delete", "지우기", "바로", "permanent"):
+            mode = "purge"
+        else:
+            mode = "recycle"
+        paths = _action_paths(entry)
+        accepted = []
+        rejected = []
+        for path in paths:
+            ok, _why = is_duplicate_clean_path(path, env)
+            if ok:
+                accepted.append(path)
+            else:
+                rejected.append(path)
+        action["params"] = {"mode": mode, "paths": accepted, "verify": True}
+        action["safety"] = "safe" if mode == "recycle" else "check"
+        if not paths:
+            action["blocked_reason"] = "지울 파일 경로가 없습니다."
+            return action
+        label = "휴지통으로" if mode == "recycle" else "바로 지우기"
+        action["detail"] = "중복·옛날 설치파일 %d개 · %s" % (len(accepted), label)
+        if rejected:
+            action["detail"] += " (다운로드·바탕 화면·문서 밖 %d개 제외)" % len(rejected)
+        if not accepted:
+            action["blocked_reason"] = "다운로드·바탕 화면·문서 폴더 안의 파일만 지울 수 있습니다."
+            return action
+        action["executable"] = True
+        return action
+
+    if kind == "ram_boost":
+        clear_cache = entry.get("clear_cache")
+        if not isinstance(clear_cache, bool):
+            clear_cache = True
+        action["params"] = {"clear_cache": clear_cache}
+        action["safety"] = "safe"
+        action["detail"] = "브라우저 캐시 비우기 + 프로세스 워킹셋 정리"
+        if not IS_WINDOWS:
+            action["detail"] += " (이 PC에서는 Windows 전용)"
+        action["executable"] = True
+        return action
+
     # flush_dns
     action["safety"] = "safe"
     action["detail"] = "ipconfig /flushdns"
@@ -3636,6 +4910,62 @@ def execute_action(action, dry_run=False, env=None):
             one = flush_dns()
             result["status"] = one.get("status") or "failed"
             result["message"] = one.get("message") or ""
+            return result
+
+        if kind == "clean_dev_cache":
+            mode = str(params.get("mode") or "recycle")
+            paths = params.get("paths") or []
+            if not paths:
+                bucket = str(params.get("safety") or "safe")
+                found = dev_leftover_items(env) or {}
+                paths = [it.get("path") for it in (found.get("items") or [])
+                         if it.get("safety") == bucket and it.get("deletable")]
+            if not paths:
+                result["status"] = "done"
+                result["message"] = "정리할 개발·AI 찌꺼기가 없습니다."
+                return result
+            summary = clean_dev_leftovers(paths, mode=mode, dry_run=dry_run, env=env)
+            result["freed_bytes"] = int(summary.get("freed_bytes") or 0)
+            if dry_run:
+                result["status"] = "done"
+                result["message"] = ("[시험 실행] %d곳 %s 를 지울 예정이었습니다."
+                                     % (summary.get("folders", 0), summary.get("freed_human")))
+            else:
+                result["status"] = "done" if summary.get("deleted_count") else "skipped"
+                result["message"] = ("%d곳 %s 정리 (실패 %d곳)"
+                                     % (summary.get("deleted_count", 0),
+                                        summary.get("freed_human"),
+                                        summary.get("failed_count", 0)))
+            return result
+
+        if kind == "clean_duplicates":
+            mode = str(params.get("mode") or "recycle")
+            paths = params.get("paths") or []
+            if not paths:
+                result["message"] = "지울 파일 경로가 없습니다."
+                return result
+            summary = clean_duplicate_files(paths, mode=mode, dry_run=dry_run, env=env,
+                                            verify=bool(params.get("verify", True)))
+            result["freed_bytes"] = int(summary.get("freed_bytes") or 0)
+            if dry_run:
+                result["status"] = "done"
+                result["message"] = ("[시험 실행] %d개 %s 를 지울 예정이었습니다."
+                                     % (summary.get("deleted_count", 0),
+                                        summary.get("freed_human")))
+            else:
+                result["status"] = "done" if summary.get("deleted_count") else "skipped"
+                result["message"] = ("%d개 %s 정리 (실패 %d개)"
+                                     % (summary.get("deleted_count", 0),
+                                        summary.get("freed_human"),
+                                        summary.get("failed_count", 0)))
+            return result
+
+        if kind == "ram_boost":
+            one = ram_boost(clear_cache=bool(params.get("clear_cache", True)),
+                            dry_run=dry_run, env=env)
+            result["status"] = "done"
+            result["message"] = one.get("message") or ""
+            result["freed_bytes"] = max(0, int(one.get("freed_bytes") or 0))
             return result
     except Exception as exc:
         log_line("처방 실행 실패(%s): %s" % (kind, exc))
@@ -4100,6 +5430,156 @@ def self_test(verbose=True):
     check("공용 시작프로그램 처방 막힘",
           blocked_recipe["actions"][1].get("executable") is False, blocked_recipe["actions"][1])
 
+    # --- v1.0.3: 개발·AI 찌꺼기 ---
+    tmp3 = tempfile.mkdtemp(prefix="cm-dev-")
+    try:
+        dev_env = dict(env)
+        dev_env["USERPROFILE"] = tmp3
+        dev_env["LOCALAPPDATA"] = os.path.join(tmp3, "AppData", "Local")
+        dev_env["APPDATA"] = os.path.join(tmp3, "AppData", "Roaming")
+        models = os.path.join(tmp3, ".ollama", "models")
+        os.makedirs(models)
+        with open(os.path.join(models, "blob.bin"), "wb") as f:
+            f.write(b"m" * 4096)
+        node_modules = os.path.join(tmp3, "proj", "node_modules")
+        os.makedirs(os.path.join(node_modules, "pkg"))
+        with open(os.path.join(node_modules, "index.js"), "wb") as f:
+            f.write(b"j" * 2048)
+        git_dir = os.path.join(tmp3, "proj", ".git", "objects")
+        os.makedirs(git_dir)
+        with open(os.path.join(git_dir, "pack"), "wb") as f:
+            f.write(b"g" * 1024)
+        src_dir = os.path.join(tmp3, "proj", "src")
+        os.makedirs(src_dir)
+        with open(os.path.join(src_dir, "main.py"), "wb") as f:
+            f.write(b"s" * 512)
+        data = dev_leftover_items(env=dev_env)
+        paths = [it["path"] for it in data["items"]]
+        check("개발·AI 목록: Ollama 모델 찾기",
+              any(p.replace("\\", "/").endswith(".ollama/models") for p in paths), paths)
+        check("개발·AI 목록: node_modules 찾기",
+              any(p.replace("\\", "/").endswith("node_modules") for p in paths), paths)
+        check("개발·AI 목록: .git 은 나오지 않음", not any(".git" in p for p in paths), paths)
+        check("개발·AI 목록: 소스 폴더는 나오지 않음",
+              not any(p.replace("\\", "/").endswith("/src") for p in paths), paths)
+        ollama_item = [it for it in data["items"] if it["label"] == "Ollama AI 모델"]
+        check("Ollama 모델은 '주의' 등급", bool(ollama_item) and ollama_item[0]["safety"] == "check",
+              ollama_item)
+        ok_models, _why = is_dev_clean_path(models, dev_env)
+        check("AI 모델 캐시는 지울 수 있음", ok_models)
+        ok_git, why_git = is_dev_clean_path(os.path.join(tmp3, "proj", ".git"), dev_env)
+        check(".git 은 지울 수 없음", not ok_git, why_git)
+        ok_src, why_src = is_dev_clean_path(src_dir, dev_env)
+        check("소스 폴더는 지울 수 없음", not ok_src, why_src)
+        ok_win, _why_win = is_dev_clean_path("C:\\Windows\\Temp\\x", dev_env)
+        check("Windows 폴더는 개발 청소도 막힘", not ok_win)
+        ollama_prog = dev_spec_path("LOCALAPPDATA", ("Programs", "Ollama"), dev_env)
+        ok_prog, why_prog = is_dev_clean_path(ollama_prog, dev_env)
+        check("Ollama 프로그램 본체는 지울 수 없음", not ok_prog, why_prog)
+        fake_venv = os.path.join(tmp3, "proj", ".venv")
+        os.makedirs(fake_venv)
+        ok_venv, why_venv = is_dev_clean_path(fake_venv, dev_env)
+        check("pyvenv.cfg 없는 .venv 는 막힘", not ok_venv, why_venv)
+        dry_dev = clean_dev_leftovers([models], mode="purge", dry_run=True, env=dev_env)
+        check("개발 캐시 시험 실행은 지우지 않음",
+              dry_dev["deleted_count"] == 1 and os.path.isdir(models), dry_dev)
+        real_dev = clean_dev_leftovers([node_modules], mode="purge", env=dev_env)
+        check("개발 캐시 실제 정리", real_dev["deleted_count"] == 1 and
+              not os.path.exists(node_modules), real_dev)
+        check("소스 폴더는 그대로", os.path.isdir(src_dir))
+        check("빈 폴더는 지우지 않아도 오류 없음",
+              clean_dev_leftovers([], mode="recycle", env=dev_env)["deleted_count"] == 0)
+    finally:
+        shutil.rmtree(tmp3, ignore_errors=True)
+
+    # --- v1.0.3: 중복 판정은 크기+해시가 같을 때만 ---
+    tmp4 = tempfile.mkdtemp(prefix="cm-dup-")
+    try:
+        dup_env = dict(env)
+        dup_env["USERPROFILE"] = tmp4
+        downloads = os.path.join(tmp4, "Downloads")
+        os.makedirs(downloads)
+        same_a = os.path.join(downloads, "영수증.pdf")
+        same_b = os.path.join(downloads, "영수증 (1).pdf")
+        diff = os.path.join(downloads, "영수증 (2).pdf")
+        for path, payload in ((same_a, b"a" * 4096), (same_b, b"a" * 4096),
+                              (diff, b"b" * 4096)):
+            with open(path, "wb") as f:
+                f.write(payload)
+        old_time = time.time() - 40 * 86400
+        for path in (same_a, same_b, diff):
+            os.utime(path, (old_time, old_time))
+        installer = os.path.join(downloads, "setup_old.zip")
+        with open(installer, "wb") as f:
+            f.write(b"z" * (2 * 1024 * 1024))
+        os.utime(installer, (old_time, old_time))
+        fresh = os.path.join(downloads, "new.zip")
+        with open(fresh, "wb") as f:
+            f.write(b"n" * 4096)
+        found = duplicate_and_installers(env=dup_env, min_bytes=1024)
+        groups = found["duplicates"]["groups"]
+        check("중복: 해시가 같은 1쌍만 묶임", len(groups) == 1 and groups[0]["copies_count"] == 1, groups)
+        kept = groups[0]["keep"]["name"] if groups else ""
+        check("중복: (1)이 붙은 쪽이 사본", kept == "영수증.pdf", kept)
+        check("중복: 이름만 비슷하고 내용이 다르면 제외",
+              all(c["name"] != "영수증 (2).pdf" for c in (groups[0]["copies"] if groups else [])),
+              groups)
+        check("옛날 설치파일 1개", found["old_installers"]["count"] == 1, found["old_installers"])
+        check("최근 압축파일은 제외",
+              all(i["name"] != "new.zip" for i in found["old_installers"]["items"]))
+        ok_out, why_out = is_duplicate_clean_path(os.path.join(tmp4, "System32", "x.exe"), dup_env)
+        check("중복 정리: 정해 둔 폴더 밖은 막힘", not ok_out, why_out)
+        ok_in, _why_in = is_duplicate_clean_path(same_b, dup_env)
+        check("중복 정리: 다운로드 안 파일은 허용", ok_in)
+        dry_dup = clean_duplicate_files([same_b], mode="purge", dry_run=True, env=dup_env)
+        check("중복 정리 시험 실행은 그대로",
+              dry_dup["deleted_count"] == 1 and os.path.exists(same_b), dry_dup)
+        verify_no = clean_duplicate_files([diff], mode="purge", verify=True, env=dup_env)
+        check("해시 확인: 중복 아닌 파일은 지우지 않음",
+              verify_no["deleted_count"] == 0 and os.path.exists(diff), verify_no)
+        verify_yes = clean_duplicate_files([same_b], mode="purge", verify=True, env=dup_env)
+        check("해시 확인: 진짜 중복은 정리",
+              verify_yes["deleted_count"] == 1 and not os.path.exists(same_b), verify_yes)
+        check("원본은 그대로", os.path.exists(same_a))
+    finally:
+        shutil.rmtree(tmp4, ignore_errors=True)
+
+    # --- v1.0.3: RAM 쾌적화 ---
+    ram = ram_status()
+    check("RAM 상태 읽기", ram.get("status") in ("ok", "unsupported"), ram)
+    if ram.get("total_bytes"):
+        check("RAM 사용률 0~100",
+              0 <= float(ram.get("percent_used") or 0) <= 100, ram.get("percent_used"))
+    check("워킹셋 정리 시험 실행",
+          empty_working_sets([os.getpid(), 4], dry_run=True).get("status") == "done")
+    check("워킹셋 정리: 핵심 PID 는 건너뜀",
+          empty_working_sets([4], dry_run=False).get("status") in ("done", "skipped"))
+    boost = ram_boost(clear_cache=False, dry_run=True, env=env)
+    check("RAM 부스트 시험 실행",
+          boost.get("status") == "done" and "RAM 사용률" in (boost.get("message") or ""),
+          boost.get("message"))
+    check("RAM 부스트: 전후 기록", isinstance(boost.get("before"), dict) and
+          isinstance(boost.get("after"), dict))
+
+    # --- v1.0.3: 늘어난 처방(clean_dev_cache · clean_duplicates · ram_boost) ---
+    dev_action = normalize_action({"type": "clean_dev_cache"}, 0, env=env)
+    check("처방: 개발 캐시 정리", dev_action.get("executable") is True and
+          (dev_action.get("params") or {}).get("safety") == "safe", dev_action)
+    blocked_dev = normalize_action({"type": "clean_dev_cache", "paths": ["C:\\Windows\\System32"]},
+                                   0, env=env)
+    check("처방: Windows 폴더 개발청소 막힘", blocked_dev.get("executable") is False, blocked_dev)
+    dup_action = normalize_action({"type": "clean_duplicates",
+                                   "paths": ["C:\\Users\\bgl73\\Downloads\\영수증 (1).pdf"]},
+                                  0, env=env)
+    check("처방: 중복 정리", dup_action.get("executable") is True, dup_action)
+    blocked_dup = normalize_action({"type": "clean_duplicates", "paths": ["C:\\Windows\\a.zip"]},
+                                   0, env=env)
+    check("처방: 시스템 경로 중복청소 막힘", blocked_dup.get("executable") is False, blocked_dup)
+    ram_action = normalize_action({"type": "ram_boost"}, 0, env=env)
+    check("처방: RAM 부스트", ram_action.get("executable") is True, ram_action)
+    check("처방: RAM 부스트 시험 실행",
+          execute_action(ram_action, dry_run=True, env=env).get("status") == "done")
+
     failed = [c for c in checks if not c[1]]
     if verbose:
         print("")
@@ -4208,7 +5688,15 @@ class PCManagerApp(object):
         self.app_rows = []
         self.apps = []
         self.app_sort = "size"
-        self.loaded = {"temp": False, "startup": False, "apps": False}
+        self.dev_data = None
+        self.dev_rows = []
+        self.dup_data = None
+        self.dup_rows = []
+        self.ram = None
+        self.ram_rows = []
+        self.ram_job = False
+        self.loaded = {"temp": False, "startup": False, "apps": False,
+                       "dev": False, "dup": False, "ram": False}
         self.family = "Malgun Gothic" if IS_WINDOWS else "Helvetica"
 
         root.title("%s v%s" % (PROGRAM_NAME, PROGRAM_VERSION))
@@ -4378,7 +5866,7 @@ class PCManagerApp(object):
         self.progress = self.ttk.Progressbar(diag_in, mode="indeterminate")
         self.progress.pack(fill="x", pady=(8, 4))
         self.lbl_scan = self._label(
-            diag_in, "이 PC의 용량·프로그램·오류 기록을 정리해 비서에게 보냅니다. (1~3분)",
+            diag_in, "이 PC의 용량·프로그램·오류 기록을 정리해 비서에게 보냅니다. (1~4분)",
             size=10, color=MUTED, wrap=980)
         self.lbl_scan.pack(fill="x")
 
@@ -4428,6 +5916,36 @@ class PCManagerApp(object):
     def _build_clean_tab(self):
         tk = self.tk
         parent = self.tab_clean
+        self.clean_notebook = self.ttk.Notebook(parent)
+        self.clean_notebook.pack(fill="both", expand=True, padx=10, pady=(6, 4))
+        sub_temp = tk.Frame(self.clean_notebook, bg=BG)
+        sub_dev = tk.Frame(self.clean_notebook, bg=BG)
+        sub_dup = tk.Frame(self.clean_notebook, bg=BG)
+        sub_ram = tk.Frame(self.clean_notebook, bg=BG)
+        try:
+            self.clean_notebook.add(sub_temp, text="임시 파일 · 응급복구")
+            self.clean_notebook.add(sub_dev, text="개발·AI 찌꺼기")
+            self.clean_notebook.add(sub_dup, text="중복 · 옛날 설치파일")
+            self.clean_notebook.add(sub_ram, text="RAM 쾌적화")
+            self.clean_notebook.bind("<<NotebookTabChanged>>", self._on_clean_tab_changed)
+        except Exception:
+            pass
+        self._build_temp_section(sub_temp)
+        self._build_dev_section(sub_dev)
+        self._build_dup_section(sub_dup)
+        self._build_ram_section(sub_ram)
+
+    def _on_clean_tab_changed(self, event=None):
+        """② 탭 안의 칸이 바뀌면 RAM 상태를 한 번 읽어 온다(아주 빠름)."""
+        try:
+            index = int(self.clean_notebook.index("current"))
+        except Exception:
+            return
+        if index == 3 and not self.loaded.get("ram"):
+            self.on_ram_refresh()
+
+    def _build_temp_section(self, parent):
+        tk = self.tk
 
         temp_card, temp_in = self._card(parent)
         temp_card.pack(fill="both", expand=True, padx=16, pady=(8, 6))
@@ -4480,6 +5998,126 @@ class PCManagerApp(object):
             "· 시스템 파일 검사: 윈도우가 자꾸 오류를 낼 때 (관리자 권한 확인 창이 뜹니다, 10~30분)",
             size=9, color=MUTED, wrap=1000)
         self.lbl_repair.pack(fill="x", pady=(8, 0))
+
+    # ②-1 개발·AI 찌꺼기 ----------------------------------------------------
+    def _build_dev_section(self, parent):
+        tk = self.tk
+        dev_card, dev_in = self._card(parent)
+        dev_card.pack(fill="both", expand=True, padx=6, pady=6)
+        row = tk.Frame(dev_in, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="개발·AI 찌꺼기 (AI 모델·설치 캐시·빌드 캐시)", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_dev_clean = tk.Button(row, text="선택 항목 정리", command=self.on_clean_dev,
+                                       bg=ACCENT, fg="white", relief="flat", bd=0,
+                                       padx=16, pady=7, font=(self.family, 10, "bold"))
+        self.btn_dev_clean.pack(side="right")
+        self.btn_dev_scan = tk.Button(row, text="개발·AI 찌꺼기 찾기", command=self.on_scan_dev,
+                                      bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                      padx=12, pady=6)
+        self.btn_dev_scan.pack(side="right", padx=(0, 8))
+        self.lbl_dev_total = self._label(
+            dev_in, "아직 찾지 않았습니다. [개발·AI 찌꺼기 찾기]를 눌러 주세요.",
+            size=10, color=MUTED, wrap=980)
+        self.lbl_dev_total.pack(fill="x", pady=(6, 0))
+        self.dev_canvas, self.dev_frame = self._scroll_area(dev_in, height=250)
+        self.var_dev_purge = tk.IntVar(value=0)
+        tk.Checkbutton(dev_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음)",
+                       variable=self.var_dev_purge, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(anchor="w", pady=(6, 0))
+        self.lbl_dev_note = self._label(
+            dev_in,
+            "· 소스 코드와 .git 은 목록에도 지울 대상에도 넣지 않습니다.\n"
+            "· 안전=다시 받으면 그만인 캐시 / 주의=다시 설치·빌드가 필요할 수 있음 / 삭제 금지=프로그램 본체\n"
+            "· 휴지통으로 옮기면 사라진 용량은 [휴지통 비우기]를 해야 실제로 늘어납니다.",
+            size=9, color=MUTED, wrap=980)
+        self.lbl_dev_note.pack(fill="x", pady=(4, 0))
+
+    # ②-2 중복 · 옛날 설치파일 ---------------------------------------------
+    def _build_dup_section(self, parent):
+        tk = self.tk
+        dup_card, dup_in = self._card(parent)
+        dup_card.pack(fill="both", expand=True, padx=6, pady=6)
+        row = tk.Frame(dup_in, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="중복 사본 · 옛날 설치파일 (다운로드·바탕 화면·문서)", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_dup_clean = tk.Button(row, text="선택 파일 정리", command=self.on_clean_dup,
+                                       bg=ACCENT, fg="white", relief="flat", bd=0,
+                                       padx=16, pady=7, font=(self.family, 10, "bold"))
+        self.btn_dup_clean.pack(side="right")
+        self.btn_dup_scan = tk.Button(row, text="중복·설치파일 찾기", command=self.on_scan_dup,
+                                      bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                      padx=12, pady=6)
+        self.btn_dup_scan.pack(side="right", padx=(0, 8))
+        self.lbl_dup_total = self._label(
+            dup_in, "아직 찾지 않았습니다. [중복·설치파일 찾기]를 눌러 주세요.",
+            size=10, color=MUTED, wrap=980)
+        self.lbl_dup_total.pack(fill="x", pady=(6, 0))
+        self.dup_canvas, self.dup_frame = self._scroll_area(dup_in, height=250)
+        self.var_dup_purge = tk.IntVar(value=0)
+        tk.Checkbutton(dup_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음)",
+                       variable=self.var_dup_purge, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(anchor="w", pady=(6, 0))
+        self.lbl_dup_note = self._label(
+            dup_in,
+            "· 이름에 (1)이 붙어 있어도 내용(크기·SHA256)이 다르면 중복으로 묶지 않습니다.\n"
+            "· 원본으로 둔 파일은 체크할 수 없습니다. 옛날 설치파일은 체크해야만 지우기 목록에 들어갑니다.\n"
+            "· Windows·Program Files 같은 시스템 폴더는 찾지도 지우지도 않습니다.",
+            size=9, color=MUTED, wrap=980)
+        self.lbl_dup_note.pack(fill="x", pady=(4, 0))
+
+    # ②-3 RAM 쾌적화 --------------------------------------------------------
+    def _build_ram_section(self, parent):
+        tk = self.tk
+        ram_card, ram_in = self._card(parent)
+        ram_card.pack(fill="x", padx=6, pady=(6, 6))
+        row = tk.Frame(ram_in, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="RAM 쾌적화", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_ram_boost = tk.Button(row, text="지금 쾌적화 (RAM 부스트)", command=self.on_ram_boost,
+                                       bg=ACCENT, fg="white", relief="flat", bd=0,
+                                       padx=16, pady=7, font=(self.family, 10, "bold"))
+        self.btn_ram_boost.pack(side="right")
+        self.btn_ram_refresh = tk.Button(row, text="새로고침", command=self.on_ram_refresh,
+                                         bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                         padx=12, pady=6)
+        self.btn_ram_refresh.pack(side="right", padx=(0, 8))
+        self.lbl_ram = self._label(ram_in, "RAM 상태를 확인하는 중…", size=11, bold=True, wrap=980)
+        self.lbl_ram.pack(fill="x", pady=(8, 2))
+        self.lbl_ram_detail = self._label(
+            ram_in,
+            "· [지금 쾌적화]는 브라우저·프로그램 캐시를 비우고 실행 중인 프로그램의 워킹셋을 정리합니다.\n"
+            "· 프로그램은 종료되지 않습니다. 화면이 잠깐 느려질 수 있지만 곧 돌아옵니다.",
+            size=9, color=MUTED, wrap=980)
+        self.lbl_ram_detail.pack(fill="x")
+        opts = tk.Frame(ram_in, bg=CARD)
+        opts.pack(fill="x", pady=(6, 0))
+        self.var_ram_cache = tk.IntVar(value=1)
+        tk.Checkbutton(opts, text="브라우저 캐시도 함께 비우기 (다시 받으면 되돌아옴)",
+                       variable=self.var_ram_cache, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(side="left")
+        self.var_ram_idle = tk.IntVar(value=0)
+        tk.Checkbutton(opts, text="유휴 백그라운드 프로그램도 고르기", variable=self.var_ram_idle,
+                       command=self.on_load_ram_candidates, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(side="left", padx=(14, 0))
+
+        idle_card, idle_in = self._card(parent)
+        idle_card.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        row2 = tk.Frame(idle_in, bg=CARD)
+        row2.pack(fill="x")
+        tk.Label(row2, text="메모리를 많이 쓰는 비핵심 프로그램 (고른 것만 종료)", bg=CARD, fg=INK,
+                 font=(self.family, 10, "bold")).pack(side="left")
+        self.btn_ram_kill = tk.Button(row2, text="고른 프로그램 끝내기",
+                                      command=self.on_kill_ram_candidates,
+                                      bg=WARN, fg="white", relief="flat", bd=0, padx=14, pady=6,
+                                      font=(self.family, 10, "bold"))
+        self.btn_ram_kill.pack(side="right")
+        self.lbl_ram_idle = self._label(idle_in, "위 칸을 체크하면 목록이 나옵니다.",
+                                        size=9, color=MUTED, wrap=980)
+        self.lbl_ram_idle.pack(fill="x", pady=(4, 0))
+        self.ram_canvas, self.ram_frame = self._scroll_area(idle_in, height=120)
 
     # ③ 시작프로그램 · 프로세스 · 설치 앱 -----------------------------------
     def _build_apps_tab(self):
@@ -4630,7 +6268,9 @@ class PCManagerApp(object):
         for name in ("btn_scan", "btn_delete", "btn_run", "btn_update", "btn_refresh_cmd",
                      "btn_pick", "btn_find", "btn_temp_scan", "btn_temp_clean", "btn_flush",
                      "btn_explorer", "btn_sfc", "btn_startup_refresh", "btn_proc_refresh",
-                     "btn_kill", "btn_apps_load", "btn_apps_features", "btn_health"):
+                     "btn_kill", "btn_apps_load", "btn_apps_features", "btn_health",
+                     "btn_dev_scan", "btn_dev_clean", "btn_dup_scan", "btn_dup_clean",
+                     "btn_ram_boost", "btn_ram_refresh", "btn_ram_kill"):
             button = getattr(self, name, None)
             try:
                 if button is not None:
@@ -4660,6 +6300,7 @@ class PCManagerApp(object):
         threading.Thread(target=self._env_check, daemon=True).start()
         threading.Thread(target=self._health_worker, daemon=True).start()
         threading.Thread(target=self._startup_worker, daemon=True).start()
+        threading.Thread(target=self._ram_worker, daemon=True).start()
         self._poll_command()
         self._auto_proc_tick()
 
@@ -4826,9 +6467,9 @@ class PCManagerApp(object):
         self.share_dir = share
         if self.messagebox.askokcancel(
                 "진단 보고서 만들기",
-                "이 PC의 디스크·큰 폴더·큰 오래된 파일·실행 프로그램·시작 프로그램·최근 7일 오류 기록을\n"
-                "정리해 공유함의 PC관리 폴더에 올립니다.\n\n"
-                "1~3분쯤 걸릴 수 있고, 그동안 창을 닫지 마세요. 시작할까요?"):
+                "이 PC의 디스크·큰 폴더·큰 오래된 파일·실행 프로그램·시작 프로그램·최근 7일 오류 기록과\n"
+                "개발·AI 찌꺼기·중복 사본·RAM 상태까지 정리해 공유함의 PC관리 폴더에 올립니다.\n\n"
+                "1~4분쯤 걸릴 수 있고, 그동안 창을 닫지 마세요. 시작할까요?"):
             self.set_busy(True, "진단 중입니다…")
             threading.Thread(target=self._scan_worker, daemon=True).start()
 
@@ -5453,6 +7094,507 @@ class PCManagerApp(object):
                            human_bytes(temp_targets_total(targets))),
                         OK if not failed else WARN)
 
+    # -- ② 개발·AI 찌꺼기 --------------------------------------------------
+    def on_scan_dev(self):
+        if self.busy:
+            return
+        self.set_busy(True, "개발·AI 찌꺼기를 찾는 중입니다… (폴더가 많으면 1분쯤 걸립니다)")
+        threading.Thread(target=self._scan_dev_worker, daemon=True).start()
+
+    def _scan_dev_worker(self):
+        try:
+            data = dev_leftover_items()
+        except Exception as exc:
+            log_line("개발·AI 찌꺼기 찾기 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "개발·AI 찌꺼기를 찾지 못했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._scan_dev_done, data)
+
+    def _scan_dev_done(self, data):
+        self.dev_data = data
+        self.loaded["dev"] = True
+        self._render_dev(data)
+        self.set_busy(False)
+        self.set_status("개발·AI 찌꺼기 %d곳, 합계 %s. 지울 곳을 체크하고 [선택 항목 정리]를 눌러 주세요."
+                        % (int(data.get("count") or 0), data.get("total_human") or "0 B"))
+
+    def _render_dev(self, data):
+        tk = self.tk
+        for row in self.dev_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.dev_rows = []
+        data = data or {}
+        items = data.get("items") or []
+        try:
+            self.lbl_dev_total.configure(
+                text="개발·AI 찌꺼기 %d곳 · 합계 %s%s"
+                     % (int(data.get("count") or 0), data.get("total_human") or "0 B",
+                        " (찾는 시간이 모자라 일부만 봤습니다)" if data.get("truncated") else ""),
+                fg=INK)
+        except Exception:
+            pass
+        for item in items:
+            frame = tk.Frame(self.dev_frame, bg=CARD)
+            frame.pack(fill="x", pady=2)
+            deletable = bool(item.get("deletable"))
+            var = tk.IntVar(value=1 if (deletable and item.get("safety") == "safe") else 0)
+            check = tk.Checkbutton(frame, variable=var, bg=CARD, activebackground=CARD,
+                                   state=("normal" if deletable else "disabled"),
+                                   command=self._update_dev_summary)
+            check.pack(side="left", anchor="n", pady=(2, 0))
+            body = tk.Frame(frame, bg=CARD)
+            body.pack(side="left", fill="x", expand=True)
+            head = tk.Frame(body, bg=CARD)
+            head.pack(fill="x")
+            grade = item.get("safety") or "check"
+            color = OK if grade == "safe" else (WARN if grade == "check" else "#c0392b")
+            tk.Label(head, text="%s  [%s] %s" % (item.get("size_human") or "0 B",
+                                                 item.get("safety_label") or "",
+                                                 item.get("label") or ""),
+                     bg=CARD, fg=color, font=(self.family, 9, "bold")).pack(side="left")
+            tk.Label(head, text="  파일 %d개 · 마지막 %s"
+                     % (int(item.get("files") or 0), item.get("age") or "-"),
+                     bg=CARD, fg=MUTED, font=(self.family, 9)).pack(side="left")
+            tk.Label(body, text=item.get("path") or "", bg=CARD, fg=INK, anchor="w",
+                     justify="left", wraplength=800,
+                     font=("Consolas" if IS_WINDOWS else "Courier", 9)).pack(fill="x")
+            note = item.get("note") or ""
+            if note:
+                tk.Label(body, text=note, bg=CARD, fg=MUTED, anchor="w", justify="left",
+                         wraplength=800, font=(self.family, 9)).pack(fill="x")
+            self.dev_rows.append({"frame": frame, "var": var, "item": item, "check": check})
+        if not items:
+            tk.Label(self.dev_frame, text="찾은 개발·AI 찌꺼기가 없습니다.", bg=CARD, fg=MUTED,
+                     font=(self.family, 9)).pack(anchor="w")
+        self._update_dev_summary()
+
+    def _selected_dev(self):
+        out = []
+        for row in self.dev_rows:
+            try:
+                if int(row["var"].get()) == 1 and row["item"].get("deletable"):
+                    out.append(row["item"])
+            except Exception:
+                continue
+        return out
+
+    def _dev_purge_mode(self):
+        try:
+            return "purge" if int(self.var_dev_purge.get()) == 1 else "recycle"
+        except Exception:
+            return "recycle"
+
+    def _update_dev_summary(self):
+        try:
+            picked = self._selected_dev()
+            if not picked:
+                self.set_status("정리할 폴더를 먼저 체크해 주세요.")
+                return
+            total = sum(int(t.get("bytes") or 0) for t in picked)
+            self.set_status("%d곳 · %s 를 정리합니다." % (len(picked), human_bytes(total)))
+        except Exception:
+            pass
+
+    def on_clean_dev(self):
+        if self.busy:
+            return
+        picked = self._selected_dev()
+        if not picked:
+            self.messagebox.showinfo("선택 없음", "정리할 폴더를 먼저 체크해 주세요.")
+            return
+        mode = self._dev_purge_mode()
+        total = sum(int(t.get("bytes") or 0) for t in picked)
+        lines = "\n".join("· %s (%s, %s)" % (t.get("label"), t.get("size_human"),
+                                            t.get("path")) for t in picked[:6])
+        if len(picked) > 6:
+            lines += "\n· 그 밖에 %d곳" % (len(picked) - 6)
+        how = ("휴지통에 넣지 않고 바로 지웁니다(되살릴 수 없음)"
+               if mode == "purge" else "휴지통으로 옮깁니다(되살릴 수 있음)")
+        if not self.messagebox.askyesno(
+                "개발·AI 찌꺼기를 정리할까요?",
+                "%d곳, 약 %s 를 %s.\n\n%s\n\n"
+                "· 폴더 자체를 지웁니다(다시 쓰면 새로 만들어집니다).\n"
+                "· 소스 코드와 .git 폴더는 지우지 않습니다.\n\n진행할까요?"
+                % (len(picked), human_bytes(total), how, lines)):
+            return
+        paths = [t.get("path") for t in picked]
+        self.set_busy(True, "개발·AI 찌꺼기를 정리하는 중입니다…")
+        threading.Thread(target=self._clean_dev_worker, args=(paths, mode), daemon=True).start()
+
+    def _clean_dev_worker(self, paths, mode):
+        try:
+            summary = clean_dev_leftovers(paths, mode=mode)
+            data = dev_leftover_items()
+        except Exception as exc:
+            log_line("개발·AI 찌꺼기 정리 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "개발·AI 찌꺼기 정리에 실패했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._clean_dev_done, summary, data)
+
+    def _clean_dev_done(self, summary, data):
+        self.dev_data = data
+        self._render_dev(data)
+        self.set_busy(False)
+        self.set_status("개발·AI 찌꺼기 %d곳(%s)을 정리했습니다. 실패 %d곳. 지금 남은 합계 %s."
+                        % (int(summary.get("deleted_count") or 0),
+                           summary.get("freed_human") or "0 B",
+                           int(summary.get("failed_count") or 0),
+                           data.get("total_human") or "0 B"),
+                        OK if not summary.get("failed_count") else WARN)
+
+    # -- ② 중복 · 옛날 설치파일 --------------------------------------------
+    def on_scan_dup(self):
+        if self.busy:
+            return
+        self.set_busy(True, "중복 파일과 옛날 설치파일을 찾는 중입니다… (해시 계산으로 1분쯤 걸립니다)")
+        threading.Thread(target=self._scan_dup_worker, daemon=True).start()
+
+    def _scan_dup_worker(self):
+        try:
+            data = duplicate_and_installers()
+        except Exception as exc:
+            log_line("중복·설치파일 찾기 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "중복·설치파일을 찾지 못했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._scan_dup_done, data)
+
+    def _scan_dup_done(self, data):
+        self.dup_data = data
+        self.loaded["dup"] = True
+        self._render_dup(data)
+        self.set_busy(False)
+        dup = (data or {}).get("duplicates") or {}
+        old = (data or {}).get("old_installers") or {}
+        self.set_status("중복 사본 %d쌍(%s) · 옛날 설치파일 %d개(%s). 지울 것을 체크하고 "
+                        "[선택 파일 정리]를 눌러 주세요."
+                        % (int(dup.get("group_count") or 0),
+                           dup.get("total_wasted_human") or "0 B",
+                           int(old.get("count") or 0), old.get("total_human") or "0 B"))
+
+    def _render_dup(self, data):
+        tk = self.tk
+        for row in self.dup_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.dup_rows = []
+        data = data or {}
+        dup = data.get("duplicates") or {}
+        old = data.get("old_installers") or {}
+        try:
+            self.lbl_dup_total.configure(
+                text="중복 사본 %d쌍(%s) · 옛날 설치파일 %d개(%s) · 합계 되찾을 수 있는 양 %s"
+                     % (int(dup.get("group_count") or 0),
+                        dup.get("total_wasted_human") or "0 B",
+                        int(old.get("count") or 0), old.get("total_human") or "0 B",
+                        data.get("reclaimable_human") or "0 B"),
+                fg=INK)
+        except Exception:
+            pass
+
+        def add_row(kind, title, path, size_bytes, size_human, note, checkable, checked,
+                    color=MUTED):
+            frame = tk.Frame(self.dup_frame, bg=CARD)
+            frame.pack(fill="x", pady=2)
+            var = tk.IntVar(value=1 if checked else 0)
+            check = tk.Checkbutton(frame, variable=var, bg=CARD, activebackground=CARD,
+                                   state=("normal" if checkable else "disabled"),
+                                   command=self._update_dup_summary)
+            check.pack(side="left", anchor="n", pady=(2, 0))
+            body = tk.Frame(frame, bg=CARD)
+            body.pack(side="left", fill="x", expand=True)
+            tk.Label(body, text="%s  %s" % (size_human, title), bg=CARD, fg=color, anchor="w",
+                     justify="left", wraplength=820,
+                     font=(self.family, 9, "bold")).pack(fill="x")
+            tk.Label(body, text=path or "", bg=CARD, fg=INK, anchor="w", justify="left",
+                     wraplength=800,
+                     font=("Consolas" if IS_WINDOWS else "Courier", 9)).pack(fill="x")
+            if note:
+                tk.Label(body, text=note, bg=CARD, fg=MUTED, anchor="w", justify="left",
+                         wraplength=800, font=(self.family, 9)).pack(fill="x")
+            self.dup_rows.append({"frame": frame, "var": var, "check": check,
+                                  "item": {"kind": kind, "path": path, "title": title,
+                                           "size_bytes": size_bytes, "checkable": checkable}})
+
+        for group in dup.get("groups") or []:
+            keep = group.get("keep") or {}
+            add_row("keep", "원본으로 둡니다: %s" % (keep.get("name") or ""),
+                    keep.get("path") or "", 0, group.get("size_human") or "0 B",
+                    "이 파일과 내용이 같은 사본 %d개를 지웁니다."
+                    % int(group.get("copies_count") or 0), False, False, color=OK)
+            for copy in group.get("copies") or []:
+                add_row("copy", "같은 파일 사본: %s" % (copy.get("name") or ""),
+                        copy.get("path") or "", int(copy.get("size_bytes") or 0),
+                        copy.get("size_human") or "0 B",
+                        "원본과 내용이 같습니다 · 마지막 %s" % (copy.get("age") or "-"),
+                        True, True, color=WARN)
+        for item in old.get("items") or []:
+            add_row("installer", "옛날 설치파일: %s" % (item.get("name") or ""),
+                    item.get("path") or "", int(item.get("size_bytes") or 0),
+                    item.get("size_human") or "0 B",
+                    "%s (마지막 %s)" % (item.get("reason") or "", item.get("age") or ""),
+                    True, False)
+        if not (dup.get("groups") or old.get("items")):
+            tk.Label(self.dup_frame, text="중복 사본이나 오래된 설치파일이 없습니다.", bg=CARD,
+                     fg=MUTED, font=(self.family, 9)).pack(anchor="w")
+        self._update_dup_summary()
+
+    def _selected_dup(self):
+        out = []
+        for row in self.dup_rows:
+            try:
+                if int(row["var"].get()) == 1 and row["item"].get("checkable"):
+                    out.append(row["item"])
+            except Exception:
+                continue
+        return out
+
+    def _dup_purge_mode(self):
+        try:
+            return "purge" if int(self.var_dup_purge.get()) == 1 else "recycle"
+        except Exception:
+            return "recycle"
+
+    def _update_dup_summary(self):
+        try:
+            picked = self._selected_dup()
+            if not picked:
+                self.set_status("지울 파일을 먼저 체크해 주세요.")
+                return
+            total = sum(int(t.get("size_bytes") or 0) for t in picked)
+            self.set_status("%d개 · %s 를 정리합니다." % (len(picked), human_bytes(total)))
+        except Exception:
+            pass
+
+    def on_clean_dup(self):
+        if self.busy:
+            return
+        picked = self._selected_dup()
+        if not picked:
+            self.messagebox.showinfo("선택 없음", "지울 파일을 먼저 체크해 주세요.")
+            return
+        mode = self._dup_purge_mode()
+        total = sum(int(t.get("size_bytes") or 0) for t in picked)
+        lines = "\n".join("· %s (%s)" % (t.get("title"), human_bytes(int(t.get("size_bytes") or 0)))
+                          for t in picked[:8])
+        if len(picked) > 8:
+            lines += "\n· 그 밖에 %d개" % (len(picked) - 8)
+        how = ("휴지통에 넣지 않고 바로 지웁니다(되살릴 수 없음)"
+               if mode == "purge" else "휴지통으로 옮깁니다(되살릴 수 있음)")
+        if not self.messagebox.askyesno(
+                "파일을 정리할까요?",
+                "%d개, 약 %s 를 %s.\n\n%s\n\n진행할까요?"
+                % (len(picked), human_bytes(total), how, lines)):
+            return
+        paths = [t.get("path") for t in picked]
+        self.set_busy(True, "중복·옛날 파일을 정리하는 중입니다…")
+        threading.Thread(target=self._clean_dup_worker, args=(paths, mode), daemon=True).start()
+
+    def _clean_dup_worker(self, paths, mode):
+        try:
+            summary = clean_duplicate_files(paths, mode=mode)
+            data = duplicate_and_installers()
+        except Exception as exc:
+            log_line("중복·설치파일 정리 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "파일 정리에 실패했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._clean_dup_done, summary, data)
+
+    def _clean_dup_done(self, summary, data):
+        self.dup_data = data
+        self._render_dup(data)
+        self.set_busy(False)
+        self.set_status("%d개(%s)를 정리했습니다. 실패 %d개."
+                        % (int(summary.get("deleted_count") or 0),
+                           summary.get("freed_human") or "0 B",
+                           int(summary.get("failed_count") or 0)),
+                        OK if not summary.get("failed_count") else WARN)
+
+    # -- ② RAM 쾌적화 ------------------------------------------------------
+    def on_ram_refresh(self):
+        if self.busy:
+            return
+        self.ram_job = True
+        self.set_busy(True, "RAM 상태를 확인하는 중입니다…")
+        threading.Thread(target=self._ram_worker, daemon=True).start()
+
+    def _ram_worker(self):
+        try:
+            status = ram_status()
+        except Exception as exc:
+            log_line("RAM 상태 확인 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "RAM 상태를 확인하지 못했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._show_ram, status)
+
+    def _show_ram(self, status):
+        status = status or {}
+        self.ram = status
+        self.loaded["ram"] = True
+        if getattr(self, "ram_job", False):
+            self.ram_job = False
+            self.set_busy(False)
+        percent = float(status.get("percent_used") or 0)
+        color = OK if percent < 70 else (WARN if percent < 88 else "#c0392b")
+        try:
+            self.lbl_ram.configure(
+                text="RAM 사용률 %.0f%% · 사용 중 %s / 전체 %s · 사용 가능 %s"
+                     % (percent, status.get("used_human") or "-",
+                        status.get("total_human") or "-",
+                        status.get("available_human") or "-"), fg=color)
+        except Exception:
+            pass
+
+    def on_ram_boost(self):
+        if self.busy:
+            return
+        try:
+            clear_cache = int(self.var_ram_cache.get()) == 1
+        except Exception:
+            clear_cache = True
+        extra = ("\n· 브라우저·프로그램 캐시도 함께 비웁니다." if clear_cache else "")
+        if not self.messagebox.askyesno(
+                "RAM 쾌적화",
+                "지금 RAM을 쾌적하게 정리합니다.\n\n"
+                "· 실행 중인 프로그램의 워킹셋을 정리합니다(프로그램은 종료되지 않습니다)."
+                "%s\n· 화면이 잠깐 느려질 수 있지만 곧 돌아옵니다.\n\n진행할까요?" % extra):
+            return
+        self.set_busy(True, "RAM을 쾌적하게 정리하는 중입니다…")
+        threading.Thread(target=self._ram_boost_worker, args=(clear_cache,), daemon=True).start()
+
+    def _ram_boost_worker(self, clear_cache):
+        try:
+            result = ram_boost(clear_cache=clear_cache)
+        except Exception as exc:
+            log_line("RAM 쾌적화 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "RAM 쾌적화에 실패했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._ram_boost_done, result)
+
+    def _ram_boost_done(self, result):
+        result = result or {}
+        self.set_busy(False)
+        self._show_ram(result.get("after") or ram_status())
+        freed = int(result.get("freed_bytes") or 0)
+        self.set_status(result.get("message") or "", OK if freed > 0 else MUTED)
+        try:
+            self.lbl_ram_detail.configure(text=result.get("message") or "", fg=MUTED)
+        except Exception:
+            pass
+        if self._ram_idle_on():
+            self.on_load_ram_candidates()
+
+    def _ram_idle_on(self):
+        try:
+            return int(self.var_ram_idle.get()) == 1
+        except Exception:
+            return False
+
+    def on_load_ram_candidates(self):
+        if self.busy:
+            return
+        if not self._ram_idle_on():
+            self._render_ram_candidates([])
+            return
+        self.set_busy(True, "메모리를 많이 쓰는 프로그램을 확인하는 중입니다…")
+        threading.Thread(target=self._ram_cand_worker, daemon=True).start()
+
+    def _ram_cand_worker(self):
+        try:
+            rows = ram_boost_candidates()
+        except Exception as exc:
+            log_line("RAM 후보 확인 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "프로그램 목록을 확인하지 못했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._render_ram_candidates, rows)
+
+    def _render_ram_candidates(self, rows):
+        tk = self.tk
+        for row in self.ram_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.ram_rows = []
+        self.set_busy(False)
+        try:
+            if not rows:
+                self.lbl_ram_idle.configure(
+                    text="지금은 정리할 만한 비핵심 프로그램이 없습니다(핵심 프로그램은 목록에 올리지 않습니다).")
+                return
+            self.lbl_ram_idle.configure(
+                text="고른 프로그램은 즉시 종료됩니다. 저장하지 않은 작업이 없는지 확인하세요.")
+        except Exception:
+            pass
+        for item in rows or []:
+            frame = tk.Frame(self.ram_frame, bg=CARD)
+            frame.pack(fill="x", pady=2)
+            var = tk.IntVar(value=0)
+            tk.Checkbutton(frame, variable=var, bg=CARD, activebackground=CARD).pack(
+                side="left", anchor="n", pady=(2, 0))
+            body = tk.Frame(frame, bg=CARD)
+            body.pack(side="left", fill="x", expand=True)
+            tk.Label(body, text="%s  (PID %s)  %s" % (item.get("name"), item.get("pid"),
+                                                      item.get("mem_human")),
+                     bg=CARD, fg=INK, anchor="w",
+                     font=(self.family, 9, "bold")).pack(fill="x")
+            self.ram_rows.append({"frame": frame, "var": var, "item": item})
+
+    def _selected_ram_candidates(self):
+        out = []
+        for row in self.ram_rows:
+            try:
+                if int(row["var"].get()) == 1:
+                    out.append(row["item"])
+            except Exception:
+                continue
+        return out
+
+    def on_kill_ram_candidates(self):
+        picked = self._selected_ram_candidates()
+        if not picked:
+            self.messagebox.showinfo("선택 없음", "끝낼 프로그램을 먼저 체크해 주세요.")
+            return
+        names = "\n".join("· %s (PID %s)" % (p.get("name"), p.get("pid")) for p in picked[:8])
+        if not self.messagebox.askyesno(
+                "프로그램 종료",
+                "아래 프로그램을 끝냅니다. 저장하지 않은 작업은 사라집니다.\n\n%s\n\n진행할까요?"
+                % names):
+            return
+        pids = [p.get("pid") for p in picked]
+        self.set_busy(True, "고른 프로그램을 끝내는 중입니다…")
+        threading.Thread(target=self._kill_ram_worker, args=(pids,), daemon=True).start()
+
+    def _kill_ram_worker(self, pids):
+        results = []
+        for pid in pids or []:
+            info = pid_info(pid) or {}
+            name = str(info.get("name") or "")
+            one = kill_process(pid, name)
+            results.append({"pid": pid, "name": name or "?", "status": one.get("status"),
+                            "message": one.get("message")})
+        self._ui(self._kill_ram_done, results)
+
+    def _kill_ram_done(self, results):
+        self.set_busy(False)
+        results = results or []
+        done = [r for r in results if r.get("status") == "done"]
+        self.set_status("프로그램 %d개를 종료했습니다. %d개는 끝내지 못했습니다."
+                        % (len(done), len(results) - len(done)),
+                        OK if done else WARN)
+        self.on_load_ram_candidates()
+
     # -- ② 응급 복구 ------------------------------------------------------
     def on_flush_dns(self):
         if not self.messagebox.askyesno("인터넷 DNS 초기화",
@@ -5979,6 +8121,11 @@ def main(argv=None):
                         help="임시·캐시 폴더와 용량을 출력합니다(아무것도 지우지 않음).")
     parser.add_argument("--list-startup", action="store_true", help="시작 프로그램 목록을 출력합니다.")
     parser.add_argument("--list-apps", action="store_true", help="설치된 프로그램 목록을 출력합니다.")
+    parser.add_argument("--list-dev", action="store_true",
+                        help="개발·AI 찌꺼기 목록을 출력합니다(아무것도 지우지 않음).")
+    parser.add_argument("--list-duplicates", action="store_true",
+                        help="중복 사본·옛날 설치파일 목록을 출력합니다(아무것도 지우지 않음).")
+    parser.add_argument("--ram", action="store_true", help="지금 RAM 사용률을 출력합니다.")
     args = parser.parse_args(argv)
 
     if args.version:
@@ -6047,6 +8194,19 @@ def main(argv=None):
     if args.list_apps:
         data = list_installed_programs()
         print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    if args.list_dev:
+        data = dev_leftover_items()
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print("합계: %s" % (data.get("total_human") or "0 B"))
+        return 0
+    if args.list_duplicates:
+        data = duplicate_and_installers()
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print("되찾을 수 있는 양: %s" % (data.get("reclaimable_human") or "0 B"))
+        return 0
+    if args.ram:
+        print(json.dumps(ram_status(), ensure_ascii=False, indent=2))
         return 0
 
     log_line("%s v%s 시작" % (PROGRAM_NAME, PROGRAM_VERSION))
