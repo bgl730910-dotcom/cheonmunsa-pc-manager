@@ -9,6 +9,17 @@
      결과(pc_action_result.json)를 남긴다.
   4) GitHub의 version.json 을 확인해 새 버전이 있으면 스스로 업데이트한다.
 
+  [v1.0.2에서 더한 기능] ② 찌꺼기 청소·응급 복구 탭 — 임시 파일·브라우저 캐시를 재어 보여 주고
+  한 번에 안전하게 비우며(사용 중인 파일은 건너뛰고 최근 1시간 안에 쓴 파일은 손대지 않는다),
+  인터넷 DNS 초기화·탐색기 재시작·시스템 파일 검사(sfc /scannow)를 실행한다.
+  ③ 시작프로그램·프로세스·설치 앱 탭 — 시작 프로그램을 끄고 다시 켜며(레지스트리는 백업 키로,
+  바로가기는 보관 폴더로 옮겨 둔다), 메모리·CPU 많이 쓰는 프로세스를 실시간으로 보여 주고
+  고른 것만 안전하게 끝내며(Windows 핵심 프로세스는 코드에서 절대 막는다), 설치된 프로그램 목록과
+  제조사 제거 창·'앱 및 기능' 열기를 제공한다.
+  그 밖에 처방전(pc_command.json)에 actions(clean_temp·disable_startup·enable_startup·
+  kill_process·flush_dns)를 담아 한 번에 적용할 수 있고, 디스크 여유 공간(20GB·10% 미만)과
+  반복되는 윈도우 오류를 창 위쪽 경고 배너와 진단 보고서(alerts·health)로 알린다.
+
 외부 라이브러리 없음(Python 3.8+ 표준 라이브러리만 사용). Windows 10/11 기준.
 """
 
@@ -37,7 +48,7 @@ import urllib.request
 # ---------------------------------------------------------------------------
 
 PROGRAM_NAME = "천문사 PC 관리"
-PROGRAM_VERSION = "1.0.1"
+PROGRAM_VERSION = "1.0.2"
 PROGRAM_ID = "cheonmunsa.pc_manager"
 SCHEMA_VERSION = 1
 
@@ -62,6 +73,18 @@ TOP_FILES = 100
 MIN_FOLDER_BYTES = 50 * 1024 * 1024    # 폴더 목록에 올릴 최소 크기
 SCAN_MAX_SECONDS = 300
 DISPLAY_MAX_ITEMS = 300
+
+# v1.0.2 — 창 위쪽 경고 배너의 기준
+DISK_FREE_MIN_BYTES = 20 * 1024 ** 3      # 20GB 미만이면 경고
+DISK_FREE_MIN_PERCENT = 10.0              # 10% 미만이면 경고
+DISK_WATCH_BYTES = 30 * 1024 ** 3         # 30GB 미만이면 미리 알림
+EVENT_ERROR_WARN_TOTAL = 50               # 최근 7일 오류·심각 50건 이상
+EVENT_REPEAT_WARN_COUNT = 10              # 같은 오류가 10번 이상 반복
+
+# v1.0.2 — 임시 파일·캐시 청소
+TEMP_MIN_AGE_SECONDS = 3600               # 1시간 안에 손댄 파일은 건너뛴다
+TEMP_MAX_ITEMS_PER_FOLDER = 300           # 한 폴더에서 한 번에 옮길 최대 개수
+TEMP_MEASURE_SECONDS = 25.0
 
 IS_WINDOWS = os.name == "nt"
 NOW_DISPLAY_FMT = "%Y-%m-%d %H:%M:%S"
@@ -1011,6 +1034,10 @@ RECYCLE_ONE_FILE = ("[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('%s',
                     "[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)")
 
 
+RECYCLE_CHUNK = 100            # PowerShell 한 번에 넘기는 항목 수(명령줄 길이 제한 대비)
+RECYCLE_SCRIPT_LIMIT = 9000    # 이보다 길면 -EncodedCommand 대신 .ps1 파일로 실행
+
+
 def build_recycle_script(entries):
     """휴지통 이동 지시를 '반복문 없는 나열문'으로 만든다(반복문·JSON 없이).
 
@@ -1018,7 +1045,8 @@ def build_recycle_script(entries):
     한 줄씩만 쓰므로 PowerShell 문법 오류 위험이 가장 적다.
     """
     lines = ["$ErrorActionPreference = 'Continue'",
-             "try { Add-Type -AssemblyName Microsoft.VisualBasic | Out-Null } catch { }"]
+             "try { Add-Type -AssemblyName Microsoft.VisualBasic | Out-Null; "
+             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }"]
     for entry in entries:
         path = _ps_quote(entry.get("path") or "")
         template = RECYCLE_ONE_DIR if entry.get("is_dir") else RECYCLE_ONE_FILE
@@ -1256,79 +1284,1608 @@ def _startup_target_exists(command):
     return False
 
 
-def get_startup_items():
-    if not IS_WINDOWS:
-        return {"status": "unsupported", "run_registry": [], "startup_folder": [],
-                "note": "Windows 전용"}
+# ---------------------------------------------------------------------------
+# 레지스트리 (시작 프로그램 · 설치된 앱)
+#
+# 레지스트리 접근은 모두 REGISTRY 하나를 거친다. 시험에서는 이 객체를 사전(dict)
+# 기반 대역으로 바꿔 끼워, 윈도우가 없는 곳에서도 판단 논리를 그대로 시험한다.
+# ---------------------------------------------------------------------------
+
+HIVE_NAMES = {
+    "HKCU": "HKEY_CURRENT_USER",
+    "HKLM": "HKEY_LOCAL_MACHINE",
+    "HKCR": "HKEY_CLASSES_ROOT",
+    "HKU": "HKEY_USERS",
+}
+
+
+class RegistryBackend(object):
+    """레지스트리 읽기/쓰기 도우미. 윈도우가 아니면 available=False 로 조용히 비켜 준다."""
+
+    def __init__(self, available=None):
+        self.available = IS_WINDOWS if available is None else bool(available)
+        self._winreg = None
+
+    def _mod(self):
+        if self._winreg is None:
+            import winreg
+            self._winreg = winreg
+        return self._winreg
+
+    def _split(self, location):
+        text = str(location or "")
+        head, _sep, rest = text.partition("\\")
+        hive = HIVE_NAMES.get(head.strip().upper())
+        if not hive or not rest:
+            raise ValueError("레지스트리 위치가 올바르지 않습니다: %s" % location)
+        return getattr(self._mod(), hive), rest
+
+    def list_values(self, location):
+        """[(이름, 값, 종류)] — 없거나 읽을 수 없으면 빈 목록."""
+        if not self.available:
+            return []
+        try:
+            root, sub = self._split(location)
+            mod = self._mod()
+            out = []
+            with mod.OpenKey(root, sub) as key:
+                index = 0
+                while True:
+                    try:
+                        name, value, kind = mod.EnumValue(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    out.append((str(name), value, int(kind)))
+                    if index > 3000:
+                        break
+            return out
+        except Exception:
+            return []
+
+    def list_subkeys(self, location):
+        if not self.available:
+            return []
+        try:
+            root, sub = self._split(location)
+            mod = self._mod()
+            out = []
+            with mod.OpenKey(root, sub) as key:
+                index = 0
+                while True:
+                    try:
+                        name = mod.EnumKey(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    out.append(str(name))
+                    if index > 6000:
+                        break
+            return out
+        except Exception:
+            return []
+
+    def set_value(self, location, name, value, kind=1):
+        """REG_SZ(1) 기본. 돌려주는 값: (성공여부, 오류메시지)"""
+        if not self.available:
+            return False, "이 PC에서는 레지스트리를 쓸 수 없습니다."
+        try:
+            root, sub = self._split(location)
+            mod = self._mod()
+            key = mod.CreateKeyEx(root, sub, 0, mod.KEY_SET_VALUE | mod.KEY_QUERY_VALUE)
+            try:
+                mod.SetValueEx(key, str(name), 0, int(kind), str(value))
+            finally:
+                try:
+                    key.Close()
+                except Exception:
+                    pass
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def delete_value(self, location, name):
+        if not self.available:
+            return False, "이 PC에서는 레지스트리를 쓸 수 없습니다."
+        try:
+            root, sub = self._split(location)
+            mod = self._mod()
+            with mod.OpenKey(root, sub, 0, mod.KEY_SET_VALUE) as key:
+                mod.DeleteValue(key, str(name))
+            return True, ""
+        except FileNotFoundError:
+            return False, "이미 없는 항목입니다."
+        except Exception as exc:
+            return False, str(exc)
+
+
+REGISTRY = RegistryBackend()
+
+
+# ---------------------------------------------------------------------------
+# 경로 잇기 (윈도우 경로 / POSIX 경로 모두)
+# ---------------------------------------------------------------------------
+
+def path_norm(path):
+    """윈도우 모양 경로는 ntpath, 그 밖은 os.path 로 다듬는다."""
+    text = str(path or "")
+    if not text:
+        return ""
+    if IS_WINDOWS or ntpath.splitdrive(text)[0] or "\\" in text:
+        return ntpath.normpath(text)
+    return os.path.normpath(text)
+
+
+def join_path(base, *parts):
+    text = str(base or "")
+    if IS_WINDOWS or ntpath.splitdrive(text)[0] or "\\" in text:
+        return ntpath.join(text, *parts)
+    return os.path.join(text, *parts)
+
+
+# ---------------------------------------------------------------------------
+# 시작 프로그램 (읽기 · 끄기 · 다시 켜기)
+# ---------------------------------------------------------------------------
+
+STARTUP_BACKUP_KEY = r"Software\CheonmunsaPCManager\DisabledRun"
+STARTUP_BACKUP_FOLDER = "DisabledStartup"
+
+# 끄면 위험한 항목(백신·보안). 목록에 뜨되 [끄기]는 막는다.
+STARTUP_BLOCKED_KEYWORDS = ("securityhealth", "windowsdefender", "defender", "msmpeng",
+                            "nissrv", "smartscreen")
+
+STARTUP_REGISTRY_LOCATIONS = (
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", r"HKCU\Run", "user", True),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce", r"HKCU\RunOnce", "user", False),
+    (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", r"HKLM\Run", "machine", False),
+    (r"HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce", r"HKLM\RunOnce", "machine", False),
+    (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+     r"HKLM\Run(32비트)", "machine", False),
+)
+
+
+def startup_location_label(location):
+    for loc, label, _scope, _toggle in STARTUP_REGISTRY_LOCATIONS:
+        if win_norm(loc) == win_norm(location):
+            return label
+    return str(location or "")
+
+
+def startup_registry_toggle_allowed(location):
+    """이 위치의 항목을 끌 수 있는지(사용자 Run 만 허용, 나머지는 읽기 전용)."""
+    for loc, _label, scope, toggle in STARTUP_REGISTRY_LOCATIONS:
+        if win_norm(loc) == win_norm(location):
+            if not toggle:
+                return False, ("%s 는 이 프로그램에서 끌 수 없습니다"
+                               "(관리자 권한이 필요하거나 한 번만 실행되는 항목)."
+                               % startup_location_label(loc))
+            return True, ""
+    return False, "알 수 없는 시작프로그램 위치입니다."
+
+
+def startup_name_blocked(name):
+    low = str(name or "").lower()
+    for word in STARTUP_BLOCKED_KEYWORDS:
+        if word in low:
+            return True, "백신·보안 프로그램(%s)은 끄지 않습니다." % name
+    return False, ""
+
+
+def startup_folder_paths(env=None):
+    """[(표시이름, 경로, 범위)] — 사용자/공용 시작프로그램 폴더."""
+    env = os.environ if env is None else env
+    out = []
+    appdata = _env_path(env, "APPDATA")
+    programdata = _env_path(env, "ProgramData")
+    if appdata:
+        out.append(("사용자 시작프로그램", join_path(
+            appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"), "user"))
+    if programdata:
+        out.append(("공용 시작프로그램", join_path(
+            programdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"), "machine"))
+    return out
+
+
+def startup_backup_dir(env=None):
+    return join_path(config_dir(), STARTUP_BACKUP_FOLDER)
+
+
+def startup_backup_index_path():
+    return join_path(config_dir(), "startup_backup.json")
+
+
+def _load_startup_index():
+    data = load_json(startup_backup_index_path(), {})
+    if not isinstance(data, dict):
+        return {}
+    items = data.get("items")
+    return items if isinstance(items, dict) else {}
+
+
+def _save_startup_index(items):
+    try:
+        write_json_atomic(startup_backup_index_path(), {"items": items or {}})
+        return True
+    except Exception as exc:
+        log_line("시작프로그램 보관 목록 저장 실패: %s" % exc)
+        return False
+
+
+def _backup_registry_entries(backend):
+    """백업 키에 보관된(꺼 둔) 레지스트리 시작프로그램."""
+    out = []
+    for name, value, kind in backend.list_values(STARTUP_BACKUP_KEY):
+        meta = None
+        try:
+            meta = json.loads(str(value))
+        except Exception:
+            meta = None
+        if not isinstance(meta, dict):
+            meta = {"value": str(value), "kind": int(kind) if kind else 1,
+                    "location": STARTUP_REGISTRY_LOCATIONS[0][0]}
+        out.append({
+            "id": "reg|%s|%s" % (meta.get("location", ""), name),
+            "kind": "registry",
+            "name": str(meta.get("name") or name),
+            "command": str(meta.get("value") or ""),
+            "location": str(meta.get("location") or ""),
+            "location_label": startup_location_label(meta.get("location")),
+            "scope": "user",
+            "registry_kind": int(meta.get("kind") or 1),
+            "enabled": False,
+            "from_backup": True,
+            "disabled_at": str(meta.get("disabled_at") or ""),
+            "target_exists": _startup_target_exists(str(meta.get("value") or "")),
+            "toggle_allowed": True,
+            "block_reason": "",
+        })
+    return out
+
+
+def _backup_folder_entries(env=None):
+    """보관 폴더로 옮겨 둔(꺼 둔) 시작프로그램 바로가기."""
+    out = []
+    index = _load_startup_index()
+    for original, meta in index.items():
+        if not isinstance(meta, dict):
+            continue
+        backup_path = str(meta.get("backup") or "")
+        if not backup_path or not os.path.exists(backup_path):
+            continue
+        out.append({
+            "id": "folder|%s" % original,
+            "kind": "folder",
+            "name": str(meta.get("name") or os.path.basename(original)),
+            "path": original,
+            "backup_path": backup_path,
+            "location": str(meta.get("location") or ""),
+            "location_label": str(meta.get("location_label") or "사용자 시작프로그램"),
+            "scope": "user",
+            "enabled": False,
+            "from_backup": True,
+            "disabled_at": str(meta.get("disabled_at") or ""),
+            "bytes": int(meta.get("bytes") or 0),
+            "toggle_allowed": True,
+            "block_reason": "",
+        })
+    return out
+
+
+def get_startup_items(env=None, backend=None):
+    """시작 프로그램 전체 목록(켜진 것 + 꺼 둔 것).
+
+    레지스트리 Run/RunOnce(사용자·공용·32비트)와 시작프로그램 폴더를 읽는다.
+    """
+    backend = backend or REGISTRY
+    env = os.environ if env is None else env
+    if not backend.available:
+        return {
+            "status": "unsupported",
+            "errors": [],
+            "run_registry": [],
+            "startup_folder": [],
+            "disabled": [],
+            "note": "Windows 전용 기능입니다.",
+        }
+
     run_items = []
     errors = []
-    try:
-        import winreg
-        keys = [
-            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU\\Run"),
-            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", "HKCU\\RunOnce"),
-            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM\\Run"),
-            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", "HKLM\\RunOnce"),
-            (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM\\Run(32)"),
-        ]
-        for hive, subkey, label in keys:
-            try:
-                with winreg.OpenKey(hive, subkey) as key:
-                    index = 0
-                    while True:
-                        try:
-                            name, value, _kind = winreg.EnumValue(key, index)
-                        except OSError:
-                            break
-                        index += 1
-                        run_items.append({
-                            "name": str(name),
-                            "command": str(value),
-                            "location": label,
-                            "target_exists": _startup_target_exists(value),
-                        })
-                        if index > 500:
-                            break
-            except OSError:
+    for location, label, scope, toggle in STARTUP_REGISTRY_LOCATIONS:
+        for name, value, _kind in backend.list_values(location):
+            if not str(name).strip():
                 continue
-    except Exception as exc:
-        errors.append(str(exc))
+            blocked, reason = startup_name_blocked(name)
+            run_items.append({
+                "id": "reg|%s|%s" % (location, name),
+                "kind": "registry",
+                "name": str(name),
+                "command": str(value),
+                "location": location,
+                "location_label": label,
+                "scope": scope,
+                "enabled": True,
+                "from_backup": False,
+                "target_exists": _startup_target_exists(value),
+                "toggle_allowed": bool(toggle) and not blocked,
+                "block_reason": reason if blocked else ("" if toggle else
+                                "%s 는 관리자 권한이 필요해 끌 수 없습니다." % label),
+            })
 
     folder_items = []
-    folders = []
-    appdata = os.environ.get("APPDATA")
-    programdata = os.environ.get("ProgramData")
-    if appdata:
-        folders.append(("사용자 시작프로그램", os.path.join(
-            appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")))
-    if programdata:
-        folders.append(("공용 시작프로그램", os.path.join(
-            programdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")))
-    for label, folder in folders:
+    for label, folder, scope in startup_folder_paths(env):
         try:
             if not os.path.isdir(folder):
                 continue
             for name in sorted(os.listdir(folder)):
-                full = os.path.join(folder, name)
+                full = join_path(folder, name)
                 try:
                     size = os.path.getsize(full)
                 except OSError:
                     size = 0
+                blocked, reason = startup_name_blocked(name)
+                allow = scope == "user" and not blocked
                 folder_items.append({
+                    "id": "folder|%s" % full,
+                    "kind": "folder",
                     "name": name,
                     "path": full,
-                    "location": label,
-                    "bytes": size,
+                    "location": folder,
+                    "location_label": label,
+                    "scope": scope,
+                    "bytes": int(size),
+                    "enabled": True,
+                    "from_backup": False,
+                    "toggle_allowed": allow,
+                    "block_reason": reason if blocked else ("" if allow else
+                                    "공용 시작프로그램은 관리자 권한이 필요해 끌 수 없습니다."),
                 })
-        except OSError:
-            continue
+        except OSError as exc:
+            errors.append(str(exc))
+
+    disabled = _backup_registry_entries(backend) + _backup_folder_entries(env)
 
     return {
         "status": "ok" if not errors else "partial",
         "errors": errors,
-        "run_registry": run_items[:200],
-        "startup_folder": folder_items[:200],
+        "run_registry": run_items[:300],
+        "startup_folder": folder_items[:300],
+        "disabled": disabled[:300],
+        "counts": {
+            "registry": len(run_items),
+            "folder": len(folder_items),
+            "disabled": len(disabled),
+        },
     }
+
+
+def all_startup_items(data):
+    """get_startup_items() 결과를 화면에 그릴 한 줄 목록으로 편다."""
+    if not isinstance(data, dict):
+        return []
+    out = []
+    out.extend(data.get("run_registry") or [])
+    out.extend(data.get("startup_folder") or [])
+    out.extend(data.get("disabled") or [])
+    return out
+
+
+def _unique_backup_target(folder, name):
+    base = str(name or "startup.lnk")
+    target = join_path(folder, base)
+    stem, ext = os.path.splitext(base)
+    count = 1
+    while os.path.exists(target):
+        count += 1
+        target = join_path(folder, "%s (%d)%s" % (stem, count, ext))
+        if count > 200:
+            break
+    return target
+
+
+def disable_startup_item(item, env=None, backend=None):
+    """시작 프로그램 끄기 — 레지스트리는 백업 키로, 바로가기는 보관 폴더로 옮긴다."""
+    backend = backend or REGISTRY
+    env = os.environ if env is None else env
+    item = item or {}
+    kind = str(item.get("kind") or "registry")
+    result = {"id": str(item.get("id") or ""), "kind": kind,
+              "name": str(item.get("name") or ""), "status": "failed", "message": ""}
+
+    if item.get("from_backup"):
+        result["status"] = "skipped"
+        result["message"] = "이미 꺼져 있습니다."
+        return result
+
+    if kind == "registry":
+        location = str(item.get("location") or "")
+        allowed, reason = startup_registry_toggle_allowed(location)
+        if not allowed:
+            result["status"] = "skipped"
+            result["message"] = reason
+            return result
+        name = str(item.get("name") or "")
+        blocked, reason = startup_name_blocked(name)
+        if blocked:
+            result["status"] = "skipped"
+            result["message"] = reason
+            return result
+        if not backend.available:
+            result["status"] = "skipped"
+            result["message"] = "이 PC에서는 레지스트리를 쓸 수 없습니다."
+            return result
+        found = None
+        for value_name, value, value_kind in backend.list_values(location):
+            if str(value_name).lower() == name.lower():
+                found = (str(value_name), str(value), int(value_kind or 1))
+                break
+        if found is None:
+            result["status"] = "skipped"
+            result["message"] = "레지스트리에 그 항목이 없습니다(이미 지워졌을 수 있습니다)."
+            return result
+        payload = json.dumps({
+            "name": found[0], "value": found[1], "kind": found[2],
+            "location": location, "disabled_at": now_local_iso(),
+        }, ensure_ascii=False)
+        ok, err = backend.set_value(STARTUP_BACKUP_KEY, found[0], payload, 1)
+        if not ok:
+            result["message"] = "백업 키에 기록하지 못했습니다: %s" % err
+            return result
+        ok2, err2 = backend.delete_value(location, found[0])
+        if not ok2:
+            # 백업만 남고 원본이 그대로면 되돌려 놓는다(중복 방지)
+            backend.delete_value(STARTUP_BACKUP_KEY, found[0])
+            result["message"] = "원래 자리에서 지우지 못했습니다: %s" % err2
+            return result
+        still_there = any(str(v[0]).lower() == name.lower() for v in backend.list_values(location))
+        backed_up = any(str(v[0]).lower() == name.lower()
+                        for v in backend.list_values(STARTUP_BACKUP_KEY))
+        if still_there or not backed_up:
+            result["message"] = "끈 뒤 확인에 실패했습니다(원래 자리 남음=%s, 백업=%s)." % (
+                still_there, backed_up)
+            return result
+        result["status"] = "done"
+        result["message"] = "끕니다 — %s (%s). 언제든 [다시 켜기]로 되돌릴 수 있습니다." % (
+            name, startup_location_label(location))
+        return result
+
+    # 시작프로그램 폴더의 바로가기
+    path = str(item.get("path") or "")
+    allowed, reason = _startup_folder_toggle_allowed(path, env)
+    if not allowed:
+        result["status"] = "skipped"
+        result["message"] = reason
+        return result
+    if not os.path.isfile(path):
+        result["status"] = "skipped"
+        result["message"] = "그 바로가기 파일이 없습니다."
+        return result
+    blocked, reason = startup_name_blocked(item.get("name") or os.path.basename(path))
+    if blocked:
+        result["status"] = "skipped"
+        result["message"] = reason
+        return result
+    backup_folder = startup_backup_dir(env)
+    try:
+        os.makedirs(backup_folder, exist_ok=True)
+    except OSError as exc:
+        result["message"] = "보관 폴더를 만들지 못했습니다: %s" % exc
+        return result
+    target = _unique_backup_target(backup_folder, os.path.basename(path))
+    try:
+        size = int(os.path.getsize(path))
+    except OSError:
+        size = 0
+    try:
+        shutil.move(path, target)
+    except Exception as exc:
+        result["message"] = "바로가기를 옮기지 못했습니다: %s" % exc
+        return result
+    index = _load_startup_index()
+    index[path] = {
+        "name": os.path.basename(path), "backup": target,
+        "location": str(item.get("location") or ""),
+        "location_label": str(item.get("location_label") or "사용자 시작프로그램"),
+        "bytes": size, "disabled_at": now_local_iso(),
+    }
+    _save_startup_index(index)
+    if os.path.exists(path) or not os.path.exists(target):
+        result["message"] = "옮긴 뒤 확인에 실패했습니다."
+        return result
+    result["status"] = "done"
+    result["message"] = "끕니다 — %s. 언제든 [다시 켜기]로 되돌릴 수 있습니다." % os.path.basename(path)
+    return result
+
+
+def _startup_folder_toggle_allowed(path, env=None):
+    env = os.environ if env is None else env
+    norm = win_norm(path)
+    if not norm:
+        return False, "경로가 비어 있습니다."
+    for label, folder, scope in startup_folder_paths(env):
+        if _is_under(norm, win_norm(folder)):
+            if scope != "user":
+                return False, "공용 시작프로그램은 관리자 권한이 필요해 끌 수 없습니다."
+            if not norm.startswith(win_norm(folder).rstrip("\\") + "\\"):
+                return False, "시작프로그램 폴더 자체는 다룰 수 없습니다."
+            return True, ""
+    return False, "시작프로그램 폴더 안의 파일이 아닙니다."
+
+
+def enable_startup_item(item, env=None, backend=None):
+    """꺼 둔 시작 프로그램을 원래 자리로 되돌린다."""
+    backend = backend or REGISTRY
+    env = os.environ if env is None else env
+    item = item or {}
+    kind = str(item.get("kind") or "registry")
+    result = {"id": str(item.get("id") or ""), "kind": kind,
+              "name": str(item.get("name") or ""), "status": "failed", "message": ""}
+
+    if not item.get("from_backup"):
+        result["status"] = "skipped"
+        result["message"] = "이미 켜져 있습니다."
+        return result
+
+    if kind == "registry":
+        if not backend.available:
+            result["status"] = "skipped"
+            result["message"] = "이 PC에서는 레지스트리를 쓸 수 없습니다."
+            return result
+        name = str(item.get("name") or "")
+        entry = None
+        for value_name, value, value_kind in backend.list_values(STARTUP_BACKUP_KEY):
+            if str(value_name).lower() != name.lower():
+                continue
+            try:
+                meta = json.loads(str(value))
+            except Exception:
+                meta = None
+            if not isinstance(meta, dict):
+                meta = {"value": str(value), "kind": int(value_kind or 1),
+                        "location": STARTUP_REGISTRY_LOCATIONS[0][0]}
+            entry = (str(value_name), meta)
+            break
+        if entry is None:
+            result["status"] = "skipped"
+            result["message"] = "보관된 항목을 찾지 못했습니다."
+            return result
+        location = str(entry[1].get("location") or STARTUP_REGISTRY_LOCATIONS[0][0])
+        allowed, reason = startup_registry_toggle_allowed(location)
+        if not allowed:
+            result["status"] = "skipped"
+            result["message"] = reason
+            return result
+        if any(str(v[0]).lower() == name.lower() for v in backend.list_values(location)):
+            result["status"] = "skipped"
+            result["message"] = "같은 이름의 항목이 이미 켜져 있습니다."
+            return result
+        ok, err = backend.set_value(location, entry[0],
+                                   str(entry[1].get("value") or ""),
+                                   int(entry[1].get("kind") or 1))
+        if not ok:
+            result["message"] = "원래 자리에 다시 넣지 못했습니다: %s" % err
+            return result
+        backend.delete_value(STARTUP_BACKUP_KEY, entry[0])
+        result["status"] = "done"
+        result["message"] = "다시 켰습니다 — %s (%s)." % (name, startup_location_label(location))
+        return result
+
+    # 바로가기 되돌리기
+    original = str(item.get("path") or "")
+    index = _load_startup_index()
+    meta = index.get(original)
+    if not isinstance(meta, dict):
+        result["status"] = "skipped"
+        result["message"] = "보관 목록에서 그 항목을 찾지 못했습니다."
+        return result
+    backup_path = str(meta.get("backup") or "")
+    if not backup_path or not os.path.exists(backup_path):
+        result["status"] = "skipped"
+        result["message"] = "보관 폴더에 그 파일이 없습니다."
+        return result
+    folder = os.path.dirname(original)
+    if not os.path.isdir(folder):
+        result["message"] = "원래 폴더가 없습니다: %s" % folder
+        return result
+    if os.path.exists(original):
+        result["status"] = "skipped"
+        result["message"] = "같은 이름의 바로가기가 이미 있습니다."
+        return result
+    try:
+        shutil.move(backup_path, original)
+    except Exception as exc:
+        result["message"] = "바로가기를 되돌리지 못했습니다: %s" % exc
+        return result
+    index.pop(original, None)
+    _save_startup_index(index)
+    if not os.path.exists(original):
+        result["message"] = "되돌린 뒤 확인에 실패했습니다."
+        return result
+    result["status"] = "done"
+    result["message"] = "다시 켰습니다 — %s." % os.path.basename(original)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 프로세스 — 많이 먹는 것 보기 / 고르기 / 안전하게 끝내기
+# ---------------------------------------------------------------------------
+
+# 어떤 경우에도 끝내지 않는 Windows 핵심 프로세스(확장자 뺀 소문자 이름).
+PROTECTED_PROCESS_NAMES = frozenset("""
+system system idle process registry memory compression secure system
+smss csrss wininit winlogon services lsass svchost explorer
+fontdrvhost dwm audiodg sihost taskhostw ctfmon lsaiso
+msmpeng nissrv securityhealthservice sgrmbroker smartscreen
+""".split())
+
+PROTECTED_PIDS = frozenset((0, 4))
+
+# 여러 낱말로 된 이름은 split() 로 나뉘므로 따로 더한다.
+PROTECTED_PROCESS_NAMES = PROTECTED_PROCESS_NAMES | frozenset(
+    ("memory compression", "system idle process", "secure system"))
+
+PID_INFO_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+try {
+  $p = Get-Process -Id %d -ErrorAction Stop
+  $path = ''
+  try { $path = [string]$p.Path } catch {}
+  $result = [pscustomobject]@{ ok = $true; pid = [int]$p.Id; name = [string]$p.ProcessName;
+                               mem_mb = [double][math]::Round(([double]$p.WorkingSet64 / 1MB), 1);
+                               path = $path }
+} catch {
+  $result = [pscustomobject]@{ ok = $false; pid = %d; name = ''; mem_mb = 0; path = '' }
+}
+$json = ConvertTo-Json -InputObject $result -Depth 3 -Compress
+[System.IO.File]::WriteAllText('{OUT}', $json, (New-Object System.Text.UTF8Encoding($false)))
+"""
+
+
+def process_base_name(name):
+    text = str(name or "").strip().lower()
+    if text.endswith(".exe"):
+        text = text[:-4]
+    return text
+
+
+def is_protected_process(name, pid=None, env=None):
+    """(보호여부, 이유). 이 함수가 True 면 종료를 시도조차 하지 않는다."""
+    if pid is not None:
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            return True, "PID가 올바르지 않습니다."
+        if pid_int in PROTECTED_PIDS:
+            return True, "Windows 핵심 프로세스(PID %d)는 끝낼 수 없습니다." % pid_int
+        if pid_int < 0:
+            return True, "PID가 올바르지 않습니다."
+        if pid_int == os.getpid():
+            return True, "이 프로그램 자신이라 끝낼 수 없습니다."
+    base = process_base_name(name)
+    if not base:
+        return True, "프로세스 이름이 없습니다."
+    if base in PROTECTED_PROCESS_NAMES:
+        return True, "Windows 핵심 프로세스(%s)는 끝낼 수 없습니다." % name
+    if base.startswith("system"):
+        return True, "Windows 핵심 프로세스(%s)는 끝낼 수 없습니다." % name
+    return False, ""
+
+
+def pid_info(pid):
+    """PID 하나의 이름·메모리·경로. 없거나 윈도우가 아니면 None."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    data, _err = run_ps_json(PID_INFO_SCRIPT % (pid_int, pid_int), timeout=30)
+    if not isinstance(data, dict):
+        return None
+    data["ok"] = bool(data.get("ok"))
+    return data
+
+
+def _pid_alive(pid, wait=0.0):
+    if wait:
+        try:
+            time.sleep(float(wait))
+        except Exception:
+            pass
+    info = pid_info(pid)
+    return bool(info and info.get("ok"))
+
+
+def kill_process(pid, name="", path="", dry_run=False, force_wait=2.0, env=None):
+    """프로세스 하나를 끝낸다. 핵심 프로세스·이름 불일치는 시도하지 않는다.
+
+    돌려주는 값: {"status": "done" | "failed" | "skipped", "message": ..., "pid": ...}
+    """
+    result = {"pid": pid, "name": str(name or ""), "status": "failed",
+              "message": "", "method": ""}
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        result["message"] = "PID가 올바르지 않습니다."
+        return result
+    protected, reason = is_protected_process(name, pid_int, env=env)
+    if protected:
+        result["status"] = "skipped"
+        result["message"] = reason
+        return result
+    if dry_run:
+        result["status"] = "done"
+        result["message"] = "[시험 실행] PID %d 를 실제로 끝내지 않았습니다." % pid_int
+        return result
+    info = pid_info(pid_int)
+    if info is None:
+        result["status"] = "skipped"
+        result["message"] = ("Windows 전용 기능입니다." if not IS_WINDOWS
+                             else "프로세스 정보를 읽지 못했습니다(PowerShell 응답 없음).")
+        return result
+    if not info.get("ok"):
+        result["status"] = "skipped"
+        result["message"] = "PID %d 프로세스가 이미 없습니다." % pid_int
+        return result
+    actual = str(info.get("name") or "")
+    if name and process_base_name(actual) != process_base_name(name):
+        result["message"] = ("PID %d 는 '%s' 입니다. 요청한 '%s' 와 달라 끝내지 않았습니다."
+                             % (pid_int, actual, name))
+        return result
+    protected, reason = is_protected_process(actual, pid_int, env=env)
+    if protected:
+        result["status"] = "skipped"
+        result["message"] = reason
+        return result
+    if not IS_WINDOWS:
+        result["status"] = "skipped"
+        result["message"] = "Windows 전용 기능입니다."
+        return result
+
+    _code, out, err = _run_cmd(["taskkill", "/PID", str(pid_int)], timeout=25)
+    result["method"] = "정상 종료 요청"
+    if _pid_alive(pid_int, force_wait):
+        _code2, out2, err2 = _run_cmd(["taskkill", "/F", "/PID", str(pid_int)], timeout=25)
+        result["method"] = "강제 종료"
+        out, err = out2, err2
+    if _pid_alive(pid_int, 1.0):
+        result["message"] = ("끝내지 못했습니다. %s" % ((err or out or "").strip()[:300]
+                                                    or "응답이 없습니다."))
+        return result
+    result["status"] = "done"
+    result["message"] = "%s (PID %d) 를 끝냈습니다(%s)." % (actual or name, pid_int,
+                                                         result["method"])
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 설치된 프로그램 (목록 · 제거 창 열기)
+# ---------------------------------------------------------------------------
+
+UNINSTALL_LOCATIONS = (
+    (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall", "공용(64비트)"),
+    (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", "공용(32비트)"),
+    (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall", "내 계정"),
+)
+
+INSTALLED_MAX = 400
+
+
+def _display_date(value):
+    text = str(value or "").strip()
+    if re.match(r"^\d{8}$", text):
+        return "%s-%s-%s" % (text[:4], text[4:6], text[6:])
+    return text
+
+
+def split_windows_command(text):
+    """따옴표를 지키며 명령줄을 인자 목록으로 나눈다."""
+    parts = []
+    current = []
+    in_quote = False
+    for ch in str(text or ""):
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if ch in " \t" and not in_quote:
+            if current:
+                parts.append("".join(current))
+                current = []
+            continue
+        current.append(ch)
+    if current:
+        parts.append("".join(current))
+    stripped = []
+    for part in parts:
+        if part.strip():
+            stripped.append(part.strip())
+    return stripped
+
+
+def list_installed_programs(backend=None, include_system=False, limit=INSTALLED_MAX):
+    """레지스트리 Uninstall 키에서 설치된 프로그램 목록을 만든다."""
+    backend = backend or REGISTRY
+    if not backend.available:
+        return {"status": "unsupported", "items": [], "count": 0,
+                "truncated": False, "errors": [], "note": "Windows 전용 기능입니다."}
+    items = []
+    errors = []
+    seen = set()
+    for location, scope_label in UNINSTALL_LOCATIONS:
+        for sub in backend.list_subkeys(location):
+            full = "%s\\%s" % (location, sub)
+            values = {}
+            for name, value, kind in backend.list_values(full):
+                values[str(name).lower()] = (str(name), value, kind)
+
+            def value_of(key, default=""):
+                found = values.get(key)
+                if not found:
+                    return default
+                return found[1]
+
+            display = str(value_of("displayname") or "").strip()
+            if not display:
+                continue
+            try:
+                system_component = int(str(value_of("systemcomponent") or "0").strip() or 0)
+            except ValueError:
+                system_component = 0
+            parent_key = str(value_of("parentkeyname") or "").strip()
+            if not include_system and (system_component == 1 or parent_key):
+                continue
+            key = display.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                size_kb = int(float(str(value_of("estimatedsize") or "0").strip() or 0))
+            except ValueError:
+                size_kb = 0
+            size_bytes = max(0, size_kb) * 1024
+            install_date = _display_date(value_of("installdate"))
+            uninstall_string = str(value_of("uninstallstring") or "").strip()
+            quiet_string = str(value_of("quietuninstallstring") or "").strip()
+            item = {
+                "id": full,
+                "name": display,
+                "version": str(value_of("displayversion") or ""),
+                "publisher": str(value_of("publisher") or ""),
+                "size_bytes": size_bytes,
+                "size_human": human_bytes(size_bytes) if size_bytes else "-",
+                "install_date": install_date,
+                "uninstall_string": uninstall_string,
+                "quiet_uninstall_string": quiet_string,
+                "location": location,
+                "scope": scope_label,
+                "system_component": bool(system_component),
+            }
+            parts, why = uninstall_arguments(item)
+            item["uninstall_allowed"] = bool(parts)
+            item["block_reason"] = why
+            items.append(item)
+    items.sort(key=lambda x: (-int(x.get("size_bytes") or 0), str(x.get("name") or "").lower()))
+    return {
+        "status": "ok" if not errors else "partial",
+        "items": items[:limit],
+        "count": len(items),
+        "truncated": len(items) > limit,
+        "errors": errors,
+    }
+
+
+def uninstall_arguments(program):
+    """제거 명령을 실행 인자 목록으로 바꾼다(msiexec /I → /X)."""
+    program = program or {}
+    raw = str(program.get("uninstall_string") or "").strip()
+    if not raw:
+        return [], "제거 명령(UninstallString)이 없습니다."
+    parts = split_windows_command(raw)
+    if not parts:
+        return [], "제거 명령을 해석하지 못했습니다."
+    exe = expand_win_vars(parts[0].strip().strip('"'))
+    base = ntpath.basename(exe).lower()
+    if base in ("msiexec", "msiexec.exe"):
+        for index, part in enumerate(parts[1:], 1):
+            if part.upper().startswith("/I"):
+                parts[index] = "/X" + part[2:]
+                break
+        return parts, ""
+    if not os.path.isfile(exe):
+        return [], "제거 프로그램을 찾지 못했습니다: %s" % exe
+    parts[0] = exe
+    return parts, ""
+
+
+def launch_uninstall(program, dry_run=False):
+    """제조사 제거 프로그램을 연다(조용한 제거가 아니라 화면이 뜨는 일반 제거)."""
+    parts, why = uninstall_arguments(program)
+    if not parts:
+        return {"status": "failed", "message": why, "command": []}
+    if dry_run:
+        return {"status": "done", "message": "[시험 실행] 실행할 명령: %s" % " ".join(parts),
+                "command": parts}
+    if not IS_WINDOWS:
+        return {"status": "failed", "message": "Windows 전용 기능입니다.", "command": parts}
+    try:
+        subprocess.Popen(parts, close_fds=True)
+    except Exception as exc:
+        return {"status": "failed", "message": "제거 창을 열지 못했습니다: %s" % exc,
+                "command": parts}
+    return {"status": "done", "command": parts,
+            "message": "제거 창을 열었습니다. 화면 안내에 따라 끝까지 진행해 주세요."}
+
+
+def open_apps_features():
+    """Windows '앱 및 기능' 화면을 연다."""
+    if not IS_WINDOWS:
+        return False, "Windows 전용 기능입니다."
+    try:
+        os.startfile("ms-settings:appsfeatures")  # noqa: S606
+        return True, ""
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(["control.exe", "appwiz.cpl"], close_fds=True)
+        return True, ""
+    except Exception as exc:
+        return False, "앱 및 기능 창을 열지 못했습니다: %s" % exc
+
+
+# ---------------------------------------------------------------------------
+# 임시 파일 · 브라우저 캐시 청소
+#
+# 원칙
+#   - 지우는 것은 '임시·캐시 폴더의 내용'뿐이고, 폴더 자체는 남긴다.
+#   - 최근 1시간 안에 손댄 파일은 건너뛴다(쓰고 있는 파일일 수 있다).
+#   - 사용 중이라 지워지지 않은 파일은 실패로 기록만 하고 넘어간다.
+#   - 임시·캐시 폴더 목록에 없는 경로는 이 기능이 절대 건드리지 않는다.
+# ---------------------------------------------------------------------------
+
+BROWSER_CACHE_NAMES = ("Cache", "Code Cache", "GPUCache", "DawnCache", "ShaderCache")
+
+
+def _win_rel_parts(rel):
+    """'Google\\Chrome' 같은 상대경로를 낱개 이름으로 나눈다(윈도우·리눅스 모두 같은 결과)."""
+    return [p for p in str(rel or "").replace("/", "\\").split("\\") if p]
+
+
+def _browser_cache_subpaths(base):
+    """User Data 아래에 실제로 있는 프로필들의 캐시 폴더 상대경로."""
+    subs = []
+    profiles = []
+    try:
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                full = os.path.join(base, name)
+                if not os.path.isdir(full):
+                    continue
+                if name.lower() == "default" or name.lower().startswith("profile"):
+                    profiles.append(name)
+    except OSError:
+        pass
+    if not profiles:
+        profiles = ["Default"]
+    for profile in profiles:
+        for cache_name in BROWSER_CACHE_NAMES:
+            path = os.path.join(base, profile, cache_name)
+            if os.path.isdir(path):
+                subs.append(os.path.join(profile, cache_name))
+    return subs
+
+
+def temp_targets(env=None):
+    """정리해도 되는 임시·캐시 폴더 후보 [(경로, 표시이름, 종류)] — 중복 없이."""
+    env = os.environ if env is None else env
+    raw = []
+    temp = _env_path(env, "TEMP", "TMP")
+    if temp:
+        raw.append((path_norm(temp), "내 임시 파일 (%TEMP%)", "temp"))
+    sysroot = _env_path(env, "SystemRoot", "windir") or "C:\\Windows"
+    raw.append((join_path(sysroot, "Temp"), "윈도우 임시 파일 (Windows\\Temp)", "temp"))
+    local = _env_path(env, "LOCALAPPDATA")
+    if local:
+        raw.append((join_path(local, "Temp"), "사용자 임시 파일 (AppData\\Local\\Temp)", "temp"))
+        raw.append((join_path(local, "CrashDumps"), "프로그램 오류 덤프 (CrashDumps)", "cache"))
+        raw.append((join_path(local, "Microsoft", "Windows", "INetCache"),
+                    "인터넷 임시 파일 (INetCache)", "cache"))
+        for browser_dir, label in (("Google\\Chrome", "크롬"), ("Microsoft\\Edge", "엣지")):
+            base = join_path(local, *(_win_rel_parts(browser_dir) + ["User Data"]))
+            for sub in _browser_cache_subpaths(base):
+                pretty = sub.replace(os.sep, " ").replace("\\", " ")
+                raw.append((join_path(base, sub), "%s %s" % (label, pretty), "cache"))
+
+    out = []
+    seen = set()
+    for path, label, kind in raw:
+        if not path:
+            continue
+        key = win_norm(path)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append((path, label, kind))
+    return out
+
+
+def is_temp_clean_path(path, env=None):
+    """임시·캐시 폴더이거나 그 안쪽 경로인지. 여기 없는 경로는 청소 기능이 건드리지 않는다."""
+    norm = win_norm(expand_win_vars(str(path or ""), env))
+    if not norm:
+        return False
+    for root, _label, _kind in temp_targets(env):
+        root_norm = win_norm(root)
+        if root_norm and _is_under(norm, root_norm):
+            return True
+    return False
+
+
+def measure_temp_folder(path, min_age=TEMP_MIN_AGE_SECONDS, max_seconds=TEMP_MEASURE_SECONDS):
+    """폴더 안 전체 용량과 '오래된 것/최근 것' 크기를 한 번에 잰다."""
+    started = time.time()
+    now = time.time()
+    info = {"bytes": 0, "files": 0, "old_bytes": 0, "old_files": 0,
+            "recent_bytes": 0, "recent_files": 0, "truncated": False}
+    try:
+        for dirpath, dirnames, filenames in os.walk(path, topdown=True,
+                                                    onerror=lambda e: None):
+            if time.time() - started > max_seconds:
+                info["truncated"] = True
+                break
+            keep = []
+            for name in dirnames:
+                full = os.path.join(dirpath, name)
+                try:
+                    if os.path.islink(full):
+                        continue
+                except OSError:
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                size = int(st.st_size)
+                info["bytes"] += size
+                info["files"] += 1
+                if st.st_mtime < now - float(min_age):
+                    info["old_bytes"] += size
+                    info["old_files"] += 1
+                else:
+                    info["recent_bytes"] += size
+                    info["recent_files"] += 1
+    except Exception:
+        pass
+    info["seconds"] = round(time.time() - started, 1)
+    info["bytes_human"] = human_bytes(info["bytes"])
+    info["old_human"] = human_bytes(info["old_bytes"])
+    return info
+
+
+def scan_temp_targets(env=None, min_age=TEMP_MIN_AGE_SECONDS):
+    """임시·캐시 폴더 목록과 각각의 용량."""
+    out = []
+    for index, (path, label, kind) in enumerate(temp_targets(env)):
+        exists = False
+        try:
+            exists = os.path.isdir(path)
+        except OSError:
+            exists = False
+        entry = {
+            "id": str(index + 1),
+            "path": path,
+            "label": label,
+            "kind": kind,
+            "exists": exists,
+            "bytes": 0,
+            "size_human": "0 B",
+            "old_bytes": 0,
+            "old_human": "0 B",
+            "files": 0,
+            "old_files": 0,
+            "recent_files": 0,
+            "truncated": False,
+            "cleanable": False,
+            "note": "" if exists else "폴더 없음",
+        }
+        if exists:
+            info = measure_temp_folder(path, min_age=min_age)
+            for key in ("bytes", "files", "old_bytes", "old_files", "recent_files", "truncated"):
+                entry[key] = info.get(key, entry[key])
+            entry["size_human"] = human_bytes(entry["bytes"])
+            entry["old_human"] = human_bytes(entry["old_bytes"])
+            entry["cleanable"] = entry["old_bytes"] > 0
+            if entry["recent_files"]:
+                entry["note"] = "최근 1시간 안에 쓴 파일 %d개는 건너뜁니다." % entry["recent_files"]
+        out.append(entry)
+    return out
+
+
+def temp_targets_total(targets):
+    return int(sum(int(t.get("bytes") or 0) for t in targets or []))
+
+
+def _dir_size_and_newest(path, max_seconds=3.0):
+    """폴더 안 전체 용량과 가장 새로운 파일의 수정 시각(폴더를 지워도 되는지 판단용)."""
+    total = 0
+    newest = 0.0
+    started = time.time()
+    try:
+        for dirpath, dirnames, filenames in os.walk(path, topdown=True, onerror=lambda e: None):
+            if time.time() - started > max_seconds:
+                break
+            keep = []
+            for name in dirnames:
+                try:
+                    if os.path.islink(os.path.join(dirpath, name)):
+                        continue
+                except OSError:
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            for name in filenames:
+                try:
+                    st = os.lstat(os.path.join(dirpath, name))
+                except OSError:
+                    continue
+                total += int(st.st_size)
+                if st.st_mtime > newest:
+                    newest = st.st_mtime
+    except Exception:
+        pass
+    return total, newest
+
+
+def _temp_children(path, min_age, max_items):
+    """정리 대상(폴더 바로 아래 항목) 목록. 최근에 쓴 것·바로가기는 건너뛴다."""
+    now = time.time()
+    cutoff = now - float(min_age)
+    entries = []
+    skipped_recent = 0
+    skipped_other = 0
+    try:
+        with os.scandir(path) as iterator:
+            for entry in iterator:
+                try:
+                    if entry.is_symlink() or _is_reparse(entry):
+                        skipped_other += 1
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if is_dir:
+                        # 폴더는 그 안에 '최근에 쓴 파일'이 있으면 통째로 지우지 않는다.
+                        size, newest = _dir_size_and_newest(entry.path)
+                        if newest and newest >= cutoff:
+                            skipped_recent += 1
+                            continue
+                        if not newest and st.st_mtime >= cutoff:
+                            skipped_recent += 1
+                            continue
+                    else:
+                        if st.st_mtime >= cutoff:
+                            skipped_recent += 1
+                            continue
+                        size = int(st.st_size)
+                    entries.append({"path": entry.path, "name": entry.name,
+                                    "is_dir": bool(is_dir), "bytes": int(size)})
+                except OSError:
+                    skipped_other += 1
+                    continue
+    except OSError:
+        skipped_other += 1
+    entries.sort(key=lambda x: -x["bytes"])
+    truncated = max(0, len(entries) - int(max_items))
+    return entries[:int(max_items)], skipped_recent, skipped_other, truncated
+
+
+def clean_temp_folder(path, mode="recycle", min_age=None, max_items=None, dry_run=False,
+                      env=None):
+    """임시·캐시 폴더 하나의 내용을 비운다(폴더 자체는 남긴다).
+
+    mode: "recycle"(휴지통으로) | "purge"(바로 지우기)
+    """
+    if mode not in ("recycle", "purge"):
+        mode = "recycle"
+    min_age = TEMP_MIN_AGE_SECONDS if min_age is None else float(min_age)
+    max_items = TEMP_MAX_ITEMS_PER_FOLDER if max_items is None else int(max_items)
+    result = {
+        "path": path, "mode": mode, "status": "skipped", "message": "",
+        "candidates": 0, "deleted": 0, "failed": 0, "freed_bytes": 0,
+        "freed_human": "0 B", "skipped_recent": 0, "skipped_other": 0,
+        "truncated": 0, "failures": [],
+    }
+    if not is_temp_clean_path(path, env):
+        result["message"] = "임시·캐시 폴더가 아니라 건너뜁니다."
+        return result
+    try:
+        if not os.path.isdir(path):
+            result["message"] = "폴더가 없습니다."
+            return result
+    except OSError:
+        result["message"] = "폴더를 확인하지 못했습니다."
+        return result
+
+    entries, skipped_recent, skipped_other, truncated = _temp_children(path, min_age, max_items)
+    result.update({"candidates": len(entries), "skipped_recent": skipped_recent,
+                   "skipped_other": skipped_other, "truncated": truncated})
+    if not entries:
+        result["status"] = "done"
+        result["message"] = "지울 것이 없습니다."
+        return result
+
+    if dry_run:
+        result["status"] = "done"
+        result["deleted"] = len(entries)
+        result["freed_bytes"] = int(sum(e["bytes"] for e in entries))
+        result["freed_human"] = human_bytes(result["freed_bytes"])
+        result["message"] = "[시험 실행] %d개(%s)를 지울 예정이었습니다." % (
+            len(entries), result["freed_human"])
+        return result
+
+    if mode == "purge":
+        for entry in entries:
+            try:
+                if entry["is_dir"]:
+                    shutil.rmtree(entry["path"], ignore_errors=False)
+                else:
+                    os.remove(entry["path"])
+            except Exception as exc:
+                still = os.path.exists(entry["path"])
+                if still:
+                    result["failed"] += 1
+                    if len(result["failures"]) < 12:
+                        result["failures"].append({"path": entry["path"],
+                                                   "name": entry["name"],
+                                                   "message": str(exc)[:200]})
+                    continue
+            result["deleted"] += 1
+            result["freed_bytes"] += int(entry["bytes"])
+    else:
+        payload = [{"id": str(index + 1), "path": entry["path"], "is_dir": entry["is_dir"]}
+                   for index, entry in enumerate(entries)]
+        parsed, err = _recycle_via_powershell(payload)
+        for index, entry in enumerate(entries):
+            ok, message = parsed.get(str(index + 1), (False, "")) if parsed else (False, err)
+            still_there = False
+            try:
+                still_there = os.path.exists(entry["path"])
+            except OSError:
+                still_there = False
+            if still_there:
+                result["failed"] += 1
+                if len(result["failures"]) < 12:
+                    result["failures"].append({"path": entry["path"], "name": entry["name"],
+                                               "message": (message or "사용 중이거나 지울 수 없음")[:200]})
+                continue
+            result["deleted"] += 1
+            result["freed_bytes"] += int(entry["bytes"])
+
+    result["freed_human"] = human_bytes(result["freed_bytes"])
+    if result["failed"] and not result["deleted"]:
+        result["status"] = "failed"
+    else:
+        result["status"] = "done"
+    bits = []
+    if result["deleted"]:
+        bits.append("%d개(%s) 정리" % (result["deleted"], result["freed_human"]))
+    if result["failed"]:
+        bits.append("%d개는 사용 중이라 건너뜀" % result["failed"])
+    if skipped_recent:
+        bits.append("최근 파일 %d개 건너뜀" % skipped_recent)
+    if truncated:
+        bits.append("%d개는 다음에" % truncated)
+    result["message"] = " · ".join(bits) or "정리할 것이 없습니다."
+    return result
+
+
+def clean_temp_targets(paths, mode="recycle", dry_run=False, env=None,
+                       progress=None):
+    """고른 임시·캐시 폴더들을 차례로 비운다."""
+    results = []
+    for path in paths or []:
+        one = clean_temp_folder(path, mode=mode, dry_run=dry_run, env=env)
+        results.append(one)
+        if progress:
+            try:
+                progress(one)
+            except Exception:
+                pass
+    freed = int(sum(int(r.get("freed_bytes") or 0) for r in results))
+    deleted = int(sum(int(r.get("deleted") or 0) for r in results))
+    failed = int(sum(int(r.get("failed") or 0) for r in results))
+    return {
+        "executed_at": now_local_iso(),
+        "mode": mode,
+        "folders": len(results),
+        "deleted_count": deleted,
+        "failed_count": failed,
+        "freed_bytes": freed,
+        "freed_human": human_bytes(freed),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 응급 복구 (DNS 초기화 · 탐색기 재시작 · 시스템 파일 검사)
+# ---------------------------------------------------------------------------
+
+def _decode_bytes(raw):
+    data = raw or b""
+    for encoding in ("utf-8", "cp949", "mbcs"):
+        try:
+            return data.decode(encoding)
+        except Exception:
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def _run_cmd(args, timeout=60):
+    """명령 하나를 조용히 실행한다. (종료코드, 표준출력, 표준에러)"""
+    try:
+        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError:
+        return -1, "", "명령을 찾지 못했습니다: %s" % (args[0] if args else "")
+    except subprocess.TimeoutExpired:
+        return -1, "", "응답이 없습니다(시간 초과 %d초)." % int(timeout)
+    except Exception as exc:
+        return -1, "", str(exc)
+    return (int(proc.returncode), _decode_bytes(proc.stdout).strip(),
+            _decode_bytes(proc.stderr).strip())
+
+
+def flush_dns(timeout=40):
+    """인터넷 주소(DNS) 캐시를 비운다 — ipconfig /flushdns."""
+    if not IS_WINDOWS:
+        return {"status": "skipped", "ok": False, "output": "",
+                "message": "Windows 전용 기능입니다."}
+    code, out, err = _run_cmd(["ipconfig", "/flushdns"], timeout=timeout)
+    output = (out or err or "")[-800:]
+    ok = code == 0
+    return {
+        "status": "done" if ok else "failed",
+        "ok": ok,
+        "returncode": code,
+        "output": output,
+        "message": ("DNS 캐시를 비웠습니다." if ok else
+                    "DNS 캐시를 비우지 못했습니다(코드 %s). %s" % (code, (err or out)[:200])),
+    }
+
+
+def explorer_running():
+    if not IS_WINDOWS:
+        return False
+    code, out, _err = _run_cmd(["tasklist", "/fi", "imagename eq explorer.exe", "/nh"],
+                               timeout=20)
+    return code == 0 and "explorer.exe" in (out or "").lower()
+
+
+def restart_explorer(timeout=40):
+    """탐색기(작업 표시줄·바탕 화면)를 껐다 켠다."""
+    if not IS_WINDOWS:
+        return {"status": "skipped", "ok": False,
+                "message": "Windows 전용 기능입니다."}
+    _run_cmd(["taskkill", "/f", "/im", "explorer.exe"], timeout=20)
+    try:
+        time.sleep(1.0)
+    except Exception:
+        pass
+    if explorer_running():
+        return {"status": "done", "ok": True,
+                "message": "탐색기를 다시 시작했습니다(윈도우가 스스로 켰습니다)."}
+    try:
+        subprocess.Popen(["explorer.exe"], close_fds=True)
+    except Exception as exc:
+        return {"status": "failed", "ok": False,
+                "message": ("탐색기를 다시 켜지 못했습니다: %s\n"
+                            "Ctrl+Shift+Esc → 파일 → 새 작업 실행 → explorer.exe 를 해 보세요."
+                            % exc)}
+    for _ in range(12):
+        try:
+            time.sleep(0.5)
+        except Exception:
+            pass
+        if explorer_running():
+            return {"status": "done", "ok": True,
+                    "message": "탐색기를 다시 켰습니다(화면이 한 번 깜빡이는 것이 정상입니다)."}
+    return {"status": "failed", "ok": False,
+            "message": ("탐색기를 다시 켰지만 확인하지 못했습니다. 작업 표시줄이 안 보이면 "
+                        "Ctrl+Shift+Esc → 파일 → 새 작업 실행 → explorer.exe 를 실행해 주세요.")}
+
+
+def is_admin():
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def open_sfc_console(elevate=True):
+    """sfc /scannow 를 새 창에서 실행한다(관리자 권한이 없으면 UAC 로 올린다)."""
+    if not IS_WINDOWS:
+        return {"status": "skipped", "ok": False, "message": "Windows 전용 기능입니다."}
+    new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    if is_admin():
+        try:
+            subprocess.Popen(["cmd.exe", "/k", "sfc /scannow"], creationflags=new_console)
+        except Exception as exc:
+            return {"status": "failed", "ok": False,
+                    "message": "검사 창을 열지 못했습니다: %s" % exc}
+        return {"status": "done", "ok": True, "elevated": False,
+                "message": ("새 창에서 Windows 시스템 파일 검사를 시작했습니다. "
+                            "10~30분 걸리고, 끝날 때까지 그 창을 닫지 마세요.")}
+    if not elevate:
+        return {"status": "skipped", "ok": False,
+                "message": ("시스템 파일 검사는 관리자 권한이 필요합니다. "
+                            "이 프로그램을 [관리자 권한으로 실행]한 뒤 다시 눌러 주세요.")}
+    try:
+        import ctypes
+        code = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe",
+                                                   "/k sfc /scannow", None, 1)
+    except Exception as exc:
+        return {"status": "failed", "ok": False,
+                "message": "관리자 권한 창을 열지 못했습니다: %s" % exc}
+    if int(code) > 32:
+        return {"status": "done", "ok": True, "elevated": True,
+                "message": ("관리자 권한 확인 창이 뜨면 [예]를 눌러 주세요. "
+                            "그 창에서 시스템 파일 검사가 시작됩니다(10~30분).")}
+    return {"status": "failed", "ok": False,
+            "message": "관리자 권한 창을 열지 못했습니다(코드 %s)." % int(code)}
+
+
+# ---------------------------------------------------------------------------
+# 용량·오류 경고 (상단 배너)
+# ---------------------------------------------------------------------------
+
+def _system_disk(disks, env=None):
+    env = os.environ if env is None else env
+    want = (_env_path(env, "SystemDrive") or "C:").lower().rstrip("\\")
+    fallback = None
+    for disk in disks or []:
+        root = str(disk.get("root") or "")
+        drive = ntpath.splitdrive(root)[0].lower().rstrip("\\")
+        if disk.get("kind") not in (None, "fixed"):
+            continue
+        if fallback is None:
+            fallback = disk
+        if drive and drive == want:
+            return disk
+    return fallback
+
+
+def _repeating_events(events, min_count=EVENT_REPEAT_WARN_COUNT, limit=3):
+    counts = {}
+    for item in (events or {}).get("items") or []:
+        source = str(item.get("source") or "?")
+        event_id = str(item.get("event_id") or "?")
+        key = (source, event_id)
+        counts[key] = counts.get(key, 0) + 1
+    repeats = [(key, count) for key, count in counts.items() if count >= int(min_count)]
+    repeats.sort(key=lambda pair: -pair[1])
+    out = []
+    for (source, event_id), count in repeats[:limit]:
+        out.append({"source": source, "event_id": event_id, "count": count})
+    return out
+
+
+def collect_alerts(disks, events, env=None):
+    """디스크 여유 공간과 반복 오류를 보고 상단 경고를 만든다."""
+    alerts = []
+    disk = _system_disk(disks, env)
+    disk_info = {}
+    if disk:
+        free = int(disk.get("free_bytes") or 0)
+        total = int(disk.get("total_bytes") or 0)
+        percent = (free * 100.0 / total) if total else 0.0
+        disk_info = {"root": disk.get("root"), "free_bytes": free,
+                     "total_bytes": total, "free_percent": round(percent, 1),
+                     "free_human": human_bytes(free), "total_human": human_bytes(total)}
+        if free < DISK_FREE_MIN_BYTES or percent < DISK_FREE_MIN_PERCENT:
+            alerts.append({
+                "code": "disk_low",
+                "level": "critical",
+                "title": "디스크 여유 공간이 부족합니다",
+                "message": ("%s 디스크 여유 공간이 %s 남았습니다(전체 %s). "
+                            "20GB·10%%보다 적어 PC가 느려지거나 프로그램 설치·업데이트가 "
+                            "실패할 수 있습니다. 아래 [찌꺼기 청소] 탭에서 임시 파일을 먼저 비워 보세요."
+                            % (disk.get("root"), human_bytes(free), human_bytes(total))),
+                "detail": disk_info,
+            })
+        elif free < DISK_WATCH_BYTES:
+            alerts.append({
+                "code": "disk_watch",
+                "level": "warning",
+                "title": "디스크 여유 공간을 지켜보세요",
+                "message": ("%s 디스크 여유 공간이 %s 남았습니다(전체 %s, %s%%). "
+                            "20GB 아래로 내려가기 전에 정리해 두면 좋습니다."
+                            % (disk.get("root"), human_bytes(free), human_bytes(total),
+                               round(percent, 1))),
+                "detail": disk_info,
+            })
+
+    event_info = {}
+    status = str((events or {}).get("status") or "")
+    if status == "ok":
+        total_events = int((events or {}).get("total") or 0)
+        repeats = _repeating_events(events)
+        event_info = {"total": total_events, "days": (events or {}).get("days"),
+                      "repeats": repeats}
+        if total_events >= EVENT_ERROR_WARN_TOTAL:
+            alerts.append({
+                "code": "event_many",
+                "level": "warning",
+                "title": "윈도우 오류 기록이 많습니다",
+                "message": ("최근 %s일 동안 오류·심각 기록이 %d건입니다. 같은 문제가 되풀이되고 "
+                            "있을 수 있습니다. 진단 보고서를 보내 주시면 원인을 찾아 드리겠습니다."
+                            % ((events or {}).get("days") or 7, total_events)),
+                "detail": event_info,
+            })
+        if repeats:
+            top = repeats[0]
+            alerts.append({
+                "code": "event_repeat",
+                "level": "warning",
+                "title": "같은 오류가 반복되고 있습니다",
+                "message": ("'%s' 오류(%s)가 %d번 반복됐습니다. "
+                            "진단 보고서를 보내 주시면 정확한 원인을 짚어 드리겠습니다."
+                            % (top.get("source"), top.get("event_id"), top.get("count"))),
+                "detail": event_info,
+            })
+
+    level = "ok"
+    for alert in alerts:
+        if alert.get("level") == "critical":
+            level = "critical"
+            break
+        if alert.get("level") == "warning":
+            level = "warning"
+    return {
+        "level": level,
+        "checked_at": now_local_iso(),
+        "alerts": alerts,
+        "disk": disk_info,
+        "event": event_info,
+        "thresholds": {
+            "disk_free_min_bytes": DISK_FREE_MIN_BYTES,
+            "disk_free_min_percent": DISK_FREE_MIN_PERCENT,
+            "event_error_warn_total": EVENT_ERROR_WARN_TOTAL,
+            "event_repeat_warn_count": EVENT_REPEAT_WARN_COUNT,
+        },
+    }
+
+
+def quick_health(env=None):
+    """진단 전체를 돌리지 않고 디스크·오류만 빠르게 확인한다(켤 때 배너용)."""
+    try:
+        disks = get_disks()
+    except Exception:
+        disks = []
+    try:
+        events = get_event_errors()
+    except Exception as exc:
+        events = {"status": "error", "items": [], "total": None, "error": str(exc)}
+    return collect_alerts(disks, events, env)
+
+
+def alert_banner_text(health, max_items=2):
+    """배너에 넣을 짧은 글. 경고가 없으면 빈 문자열."""
+    alerts = (health or {}).get("alerts") or []
+    if not alerts:
+        return ""
+    lines = []
+    for alert in alerts[:max_items]:
+        head = "⚠ " if alert.get("level") == "critical" else "· "
+        lines.append(head + str(alert.get("message") or alert.get("title") or ""))
+    if len(alerts) > max_items:
+        lines.append("· 그 밖에 경고 %d건 (진단 보고서를 보내면 자세히 확인합니다)"
+                     % (len(alerts) - max_items))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1345,6 +2902,7 @@ def check_environment():
         "powershell_version": "",
         "recycle_api": False,
         "recycle_message": "",
+        "admin": is_admin(),
     }
     try:
         import tkinter  # noqa: F401
@@ -1420,6 +2978,9 @@ def build_report(share_dir=None, program_dir=None, progress=None,
     events = get_event_errors() if include_events else {"status": "skipped"}
 
     disks = get_disks()
+    health = collect_alerts(disks, events)
+    for alert in health.get("alerts") or []:
+        warnings.append(str(alert.get("message") or alert.get("title") or ""))
     report = {
         "schema": SCHEMA_REPORT,
         "schema_version": SCHEMA_VERSION,
@@ -1441,6 +3002,8 @@ def build_report(share_dir=None, program_dir=None, progress=None,
         "processes": processes,
         "startup": startup,
         "event_errors_7d": events,
+        "alerts": health.get("alerts") or [],
+        "health": health,
         "scan": {
             "roots": roots,
             "skipped_roots": skipped_roots,
@@ -1551,6 +3114,7 @@ def normalize_command(raw, share_dir=None, program_dir=None, env=None):
             "kind": kind,
         })
 
+    actions = normalize_actions(raw.get("actions") or raw.get("처방"), env=env)
     return {
         "schema": raw.get("schema") or SCHEMA_COMMAND,
         "schema_version": raw.get("schema_version") or SCHEMA_VERSION,
@@ -1558,6 +3122,7 @@ def normalize_command(raw, share_dir=None, program_dir=None, env=None):
         "issued_at": str(raw.get("issued_at") or ""),
         "diagnosis_summary": summary,
         "items": items,
+        "actions": actions,
         "raw_keys": sorted([k for k in raw.keys()])[:30],
     }
 
@@ -1580,22 +3145,61 @@ def load_command(share_dir, program_dir=None, env=None):
 # 휴지통으로 옮기기
 # ---------------------------------------------------------------------------
 
+def run_powershell_file(script, timeout=120):
+    """PowerShell 스크립트를 임시 .ps1 파일로 만들어 실행한다(긴 스크립트용).
+
+    -EncodedCommand 는 길이 제한(약 32KB)에 걸릴 수 있어, 임시파일을 많이 다룰 때는
+    이쪽으로 넘긴다.
+    """
+    if not IS_WINDOWS:
+        return False, "", "Windows 전용 기능입니다."
+    tmpdir = tempfile.mkdtemp(prefix="cm-psf-")
+    path = os.path.join(tmpdir, "do.ps1")
+    try:
+        with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(str(script))
+        cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA",
+               "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", path]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return False, "", "PowerShell 응답이 없습니다(시간 초과 %d초)." % timeout
+    except Exception as exc:
+        return False, "", str(exc)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    out = _decode_bytes(proc.stdout).strip()
+    err = _decode_bytes(proc.stderr).strip()
+    if proc.returncode != 0:
+        return False, out, err or ("PowerShell 종료 코드 %d" % proc.returncode)
+    return True, out, err
+
+
 def _recycle_via_powershell(entries, timeout=None):
     """entries: [{'id','path','is_dir'}] → ({id: (ok, message)}, 오류메시지)"""
     if not IS_WINDOWS:
         return {}, "Windows가 아니어서 휴지통을 사용할 수 없습니다."
     if not entries:
         return {}, ""
-    if timeout is None:
-        timeout = min(900, 90 + 20 * max(1, len(entries)))
-    script = build_recycle_script(entries)
-    ok, out, err = run_powershell(script, timeout=timeout)
-    parsed = parse_recycle_output(out)
+    parsed = {}
+    errors = []
+    # 명령줄 길이 제한을 피하려고 한 번에 100개씩 나누어 실행한다.
+    for start in range(0, len(entries), RECYCLE_CHUNK):
+        chunk = entries[start:start + RECYCLE_CHUNK]
+        script = build_recycle_script(chunk)
+        if len(script) > RECYCLE_SCRIPT_LIMIT:
+            ok, out, err = run_powershell_file(script, timeout=timeout or 180)
+        else:
+            ok, out, err = run_powershell(
+                script, timeout=timeout or min(900, 90 + 20 * max(1, len(chunk))))
+        for key, value in parse_recycle_output(out).items():
+            parsed[key] = value
+        if not ok:
+            errors.append(err or "PowerShell 실행 실패")
     if not parsed:
-        return {}, err or "휴지통 처리 결과를 받지 못했습니다."
-    if not ok and not parsed:
-        return {}, err or "PowerShell 실행 실패"
-    return parsed, ""
+        return {}, (errors[0] if errors else "휴지통 처리 결과를 받지 못했습니다.")
+    return parsed, (errors[0] if errors else "")
 
 
 def measure_size(path, limit_seconds=20.0):
@@ -1726,6 +3330,394 @@ def write_result_file(result, share_dir, command=None):
     path = os.path.join(folder, RESULT_FILE)
     write_json_atomic(path, payload)
     return path
+
+
+# ---------------------------------------------------------------------------
+# 통합 처방전 (pc_command.json 의 actions)
+#
+# v1.0.1 의 items(휴지통으로 옮길 항목)는 그대로 두고, 그 옆에 actions 를 더한다.
+# actions 가 없는 예전 지시서는 v1.0.1 과 똑같이 동작한다(하위 호환).
+#
+#   actions: [
+#     {"type": "clean_temp", "mode": "recycle", "paths": ["%TEMP%"]},
+#     {"type": "disable_startup", "name": "OneDrive", "location": "HKCU\\Run"},
+#     {"type": "enable_startup",  "name": "OneDrive"},
+#     {"type": "kill_process", "pid": 8123, "name": "chrome"},
+#     {"type": "flush_dns"}
+#   ]
+# ---------------------------------------------------------------------------
+
+ACTION_TYPES = ("clean_temp", "disable_startup", "enable_startup", "kill_process", "flush_dns")
+ACTION_MAX = 50
+
+ACTION_TYPE_LABELS = {
+    "clean_temp": "임시 파일 정리",
+    "disable_startup": "시작 프로그램 끄기",
+    "enable_startup": "시작 프로그램 다시 켜기",
+    "kill_process": "프로세스 끝내기",
+    "flush_dns": "인터넷 DNS 캐시 비우기",
+}
+
+
+def _action_type_of(entry):
+    if isinstance(entry, str):
+        return str(entry).strip().lower().replace("-", "_").replace(" ", "_")
+    if isinstance(entry, dict):
+        for key in ("type", "action", "종류", "처방"):
+            value = entry.get(key)
+            if value:
+                return str(value).strip().lower().replace("-", "_").replace(" ", "_")
+    return ""
+
+
+def _action_paths(entry):
+    raw = entry.get("paths")
+    if raw is None:
+        raw = entry.get("path") or entry.get("경로")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        text = tidy_path(str(item or ""))
+        if text:
+            out.append(text)
+    return out
+
+
+def _startup_kind_of(entry):
+    """레지스트리 항목인지 시작프로그램 폴더 항목인지 판단한다."""
+    location = str(entry.get("location") or entry.get("위치") or "").strip()
+    path = str(entry.get("path") or entry.get("경로") or "").strip()
+    if location.lower() in ("folder", "startup_folder", "시작프로그램 폴더", "폴더"):
+        return "folder"
+    if location and ("\\run" in location.lower() or location.lower().startswith(("hkcu", "hklm"))):
+        return "registry"
+    if path and not location:
+        return "folder"
+    return "registry"
+
+
+def _normalize_location(value):
+    text = str(value or "").strip()
+    if not text:
+        return r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    for loc, label, _scope, _toggle in STARTUP_REGISTRY_LOCATIONS:
+        if text.lower() in (label.lower(), loc.lower()):
+            return loc
+    if text.lower() in ("hkcu\\run", "hkcu_run", "run", "사용자 run"):
+        return r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    return text
+
+
+def normalize_action(entry, index=0, env=None):
+    """처방 한 줄을 화면에 쓸 수 있는 꼴로 다듬는다. 알아볼 수 없으면 None."""
+    if not isinstance(entry, (str, dict)):
+        return None
+    if isinstance(entry, str):
+        entry = {"type": entry}
+    kind = _action_type_of(entry)
+    if not kind:
+        return None
+    action_id = entry.get("id")
+    if action_id is None or str(action_id).strip() == "":
+        action_id = "a%d" % (index + 1)
+    action = {
+        "id": str(action_id),
+        "type": kind,
+        "title": ACTION_TYPE_LABELS.get(kind, "알 수 없는 처방(%s)" % kind),
+        "detail": "",
+        "params": {},
+        "safety": "check",
+        "default_checked": False,
+        "executable": False,
+        "blocked_reason": "",
+        "reason": str(entry.get("reason") or entry.get("이유") or ""),
+    }
+    if kind not in ACTION_TYPES:
+        action["title"] = "알 수 없는 처방: %s" % kind
+        action["blocked_reason"] = "이 버전이 모르는 처방 종류입니다."
+        return action
+
+    raw_default = entry.get("default_checked")
+    if isinstance(raw_default, bool):
+        action["default_checked"] = raw_default
+
+    if kind == "clean_temp":
+        mode = str(entry.get("mode") or entry.get("방식") or "recycle").strip().lower()
+        if mode in ("purge", "delete", "지우기", "바로", "permanent"):
+            mode = "purge"
+        else:
+            mode = "recycle"
+        paths = _action_paths(entry)
+        accepted = []
+        rejected = []
+        for path in paths:
+            if is_temp_clean_path(path, env):
+                accepted.append(path)
+            else:
+                rejected.append(path)
+        if paths and not accepted:
+            action["blocked_reason"] = ("임시·캐시 폴더가 아닌 경로라 실행하지 않습니다: %s"
+                                        % ", ".join(rejected[:3]))
+        action["params"] = {"mode": mode, "paths": accepted}
+        action["safety"] = "safe" if mode == "recycle" else "check"
+        label = "휴지통으로" if mode == "recycle" else "바로 지우기"
+        if accepted:
+            action["detail"] = "대상 %d곳 · %s" % (len(accepted), label)
+        else:
+            action["detail"] = "대상: 임시 파일·브라우저 캐시 전체 · %s" % label
+        if rejected:
+            action["detail"] += " (임시 폴더가 아닌 %d곳은 제외)" % len(rejected)
+        action["executable"] = bool(accepted) or not paths
+        return action
+
+    if kind in ("disable_startup", "enable_startup"):
+        name = str(entry.get("name") or entry.get("이름") or "").strip()
+        kind_of = _startup_kind_of(entry)
+        location = _normalize_location(entry.get("location") or entry.get("위치"))
+        path = str(entry.get("path") or entry.get("경로") or "").strip()
+        action["params"] = {"name": name, "location": location, "kind": kind_of, "path": path,
+                            "location_label": startup_location_label(location)}
+        if not name and not path:
+            action["blocked_reason"] = "무엇을 켜거나 끌지(이름)가 없습니다."
+            return action
+        if kind_of == "folder" and not path:
+            action["blocked_reason"] = "시작프로그램 폴더 항목은 바로가기 경로(path)가 필요합니다."
+            return action
+        blocked, reason = startup_name_blocked(name or os.path.basename(path))
+        if blocked:
+            action["blocked_reason"] = reason
+        if kind_of == "registry":
+            allowed, why = startup_registry_toggle_allowed(location)
+            if not allowed:
+                action["blocked_reason"] = why
+        if kind == "enable_startup":
+            action["safety"] = "safe"
+        if action["blocked_reason"]:
+            return action
+        action["executable"] = True
+        action["detail"] = "%s (%s)" % (name or os.path.basename(path),
+                                        startup_location_label(location)
+                                        if kind_of == "registry" else "시작프로그램 폴더")
+        return action
+
+    if kind == "kill_process":
+        name = str(entry.get("name") or entry.get("이름") or "").strip()
+        raw_pid = entry.get("pid")
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            pid = None
+        action["params"] = {"pid": pid, "name": name}
+        if pid is None:
+            action["blocked_reason"] = "PID가 없습니다."
+            return action
+        if not name:
+            action["blocked_reason"] = "프로세스 이름이 없습니다(PID만으로는 끝내지 않습니다)."
+            return action
+        protected, reason = is_protected_process(name, pid, env)
+        if protected:
+            action["blocked_reason"] = reason
+            return action
+        action["executable"] = True
+        action["detail"] = "%s (PID %d)" % (name, pid)
+        return action
+
+    # flush_dns
+    action["safety"] = "safe"
+    action["detail"] = "ipconfig /flushdns"
+    if not IS_WINDOWS:
+        action["detail"] += " (이 PC에서는 Windows 전용)"
+    action["executable"] = True
+    return action
+
+
+def normalize_actions(raw_actions, env=None, limit=ACTION_MAX):
+    """지시서의 actions 배열을 목록으로. 형식이 조금 달라도 받아 준다."""
+    if raw_actions is None:
+        return []
+    if isinstance(raw_actions, (str, dict)):
+        raw_actions = [raw_actions]
+    if not isinstance(raw_actions, list):
+        return []
+    out = []
+    for index, entry in enumerate(raw_actions):
+        if len(out) >= limit:
+            break
+        try:
+            action = normalize_action(entry, index, env)
+        except Exception as exc:
+            log_line("처방 한 줄 해석 실패: %s" % exc)
+            continue
+        if action is not None:
+            out.append(action)
+    return out
+
+
+def execute_action(action, dry_run=False, env=None):
+    """처방 한 줄 실행. 돌려주는 값: {"status": "done"|"failed"|"skipped", ...}"""
+    action = action or {}
+    kind = str(action.get("type") or "")
+    result = {
+        "id": str(action.get("id") or ""),
+        "type": kind,
+        "title": str(action.get("title") or ACTION_TYPE_LABELS.get(kind, kind)),
+        "status": "skipped",
+        "message": "",
+        "freed_bytes": 0,
+    }
+    if not action.get("executable"):
+        result["message"] = action.get("blocked_reason") or "안전장치에 걸려 실행하지 않습니다."
+        return result
+    params = action.get("params") or {}
+    try:
+        if kind == "clean_temp":
+            mode = str(params.get("mode") or "recycle")
+            paths = params.get("paths") or []
+            if not paths:
+                paths = [t["path"] for t in scan_temp_targets(env) if t.get("cleanable")]
+            if not paths:
+                result["status"] = "done"
+                result["message"] = "지울 임시 파일이 없습니다."
+                return result
+            summary = clean_temp_targets(paths, mode=mode, dry_run=dry_run, env=env)
+            result["freed_bytes"] = int(summary.get("freed_bytes") or 0)
+            if dry_run:
+                result["status"] = "done"
+                result["message"] = ("[시험 실행] %d곳에서 %s 를 지울 예정이었습니다."
+                                     % (summary.get("folders", 0), summary.get("freed_human")))
+            else:
+                result["status"] = "done" if summary.get("deleted_count") else "skipped"
+                result["message"] = ("%d곳 %d개 %s 정리 (건너뜀 %d개)"
+                                     % (summary.get("folders", 0), summary.get("deleted_count"),
+                                        summary.get("freed_human"), summary.get("failed_count")))
+            return result
+
+        if kind in ("disable_startup", "enable_startup"):
+            item = {
+                "kind": params.get("kind") or "registry",
+                "name": params.get("name") or "",
+                "location": params.get("location") or "",
+                "location_label": params.get("location_label") or "",
+                "path": params.get("path") or "",
+            }
+            if kind == "disable_startup":
+                if dry_run:
+                    result["status"] = "done"
+                    result["message"] = "[시험 실행] %s 를 끌 예정이었습니다." % item["name"]
+                    return result
+                one = disable_startup_item(item, env=env)
+            else:
+                item["from_backup"] = True
+                if dry_run:
+                    result["status"] = "done"
+                    result["message"] = "[시험 실행] %s 를 다시 켤 예정이었습니다." % item["name"]
+                    return result
+                one = enable_startup_item(item, env=env)
+            result["status"] = one.get("status") or "failed"
+            result["message"] = one.get("message") or ""
+            return result
+
+        if kind == "kill_process":
+            one = kill_process(params.get("pid"), params.get("name"), dry_run=dry_run, env=env)
+            result["status"] = one.get("status") or "failed"
+            result["message"] = one.get("message") or ""
+            return result
+
+        if kind == "flush_dns":
+            if dry_run:
+                result["status"] = "done"
+                result["message"] = "[시험 실행] ipconfig /flushdns 를 실행할 예정이었습니다."
+                return result
+            one = flush_dns()
+            result["status"] = one.get("status") or "failed"
+            result["message"] = one.get("message") or ""
+            return result
+    except Exception as exc:
+        log_line("처방 실행 실패(%s): %s" % (kind, exc))
+        result["status"] = "failed"
+        result["message"] = str(exc)
+        return result
+    result["message"] = "이 버전이 모르는 처방입니다: %s" % kind
+    return result
+
+
+def empty_action_result():
+    return {"executed_at": now_local_iso(), "mode": "actions", "requested_count": 0,
+            "succeeded_count": 0, "failed_count": 0, "skipped_count": 0,
+            "total_freed_bytes": 0, "total_freed_human": "0 B", "results": []}
+
+
+def execute_actions(actions, dry_run=False, env=None, progress=None):
+    """고른 처방들을 차례로 실행하고 결과를 모은다."""
+    results = []
+    for action in actions or []:
+        one = execute_action(action, dry_run=dry_run, env=env)
+        results.append(one)
+        if progress:
+            try:
+                progress(one)
+            except Exception:
+                pass
+    done = [r for r in results if r.get("status") == "done"]
+    failed = [r for r in results if r.get("status") == "failed"]
+    skipped = [r for r in results if r.get("status") == "skipped"]
+    freed = int(sum(int(r.get("freed_bytes") or 0) for r in done))
+    return {
+        "executed_at": now_local_iso(),
+        "mode": "dry_run" if dry_run else "actions",
+        "requested_count": len(results),
+        "succeeded_count": len(done),
+        "failed_count": len(failed),
+        "skipped_count": len(skipped),
+        "total_freed_bytes": freed,
+        "total_freed_human": human_bytes(freed),
+        "results": results,
+    }
+
+
+def empty_deletion_result(mode="recycle_bin"):
+    return {"executed_at": now_local_iso(), "mode": mode, "requested_count": 0,
+            "succeeded_count": 0, "failed_count": 0, "skipped_count": 0,
+            "total_freed_bytes": 0, "total_freed_human": "0 B", "results": []}
+
+
+def run_prescription(items, actions, share_dir=None, program_dir=None, dry_run=False,
+                     progress=None, env=None):
+    """휴지통 이동(items)과 추가 조치(actions)를 한 번에 실행하고 결과를 합친다.
+
+    맨 위쪽 키(mode·results·total_freed_bytes …)는 v1.0.1 과 같은 뜻으로 두어,
+    예전 방식으로 읽는 쪽도 그대로 쓸 수 있게 한다.
+    """
+    items = items or []
+    actions = actions or []
+    if items:
+        deletion = execute_deletions(items, share_dir, program_dir, dry_run=dry_run, env=env)
+    else:
+        deletion = empty_deletion_result("dry_run" if dry_run else "recycle_bin")
+    if actions:
+        action_result = execute_actions(actions, dry_run=dry_run, env=env)
+    else:
+        action_result = empty_action_result()
+
+    combined = dict(deletion)
+    combined["deletions"] = deletion
+    combined["actions"] = action_result
+    combined["action_results"] = action_result.get("results") or []
+    combined["actions_succeeded_count"] = action_result.get("succeeded_count", 0)
+    combined["actions_failed_count"] = action_result.get("failed_count", 0)
+    combined["actions_skipped_count"] = action_result.get("skipped_count", 0)
+    combined["actions_freed_bytes"] = action_result.get("total_freed_bytes", 0)
+    combined["acted_at"] = now_local_iso()
+    if items and actions:
+        combined["mode"] = "dry_run+actions" if dry_run else "recycle_bin+actions"
+    elif actions:
+        combined["mode"] = "dry_run" if dry_run else "actions"
+    return combined
 
 
 # ---------------------------------------------------------------------------
@@ -1955,6 +3947,159 @@ def self_test(verbose=True):
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
+    # --- v1.0.2: 시작 프로그램 끄기·다시 켜기 (가짜 레지스트리로 시험) ---
+
+    class _FakeRegistry(object):
+        available = True
+
+        def __init__(self):
+            self.data = {}
+
+        def list_values(self, location):
+            return list(self.data.get(location, []))
+
+        def list_subkeys(self, location):
+            return list(self.data.get("sub:" + location, []))
+
+        def set_value(self, location, name, value, kind=1):
+            self.data.setdefault(location, []).append((str(name), str(value), int(kind)))
+            return True, ""
+
+        def delete_value(self, location, name):
+            self.data[location] = [v for v in self.data.get(location, []) if v[0] != name]
+            return True, ""
+
+    fake = _FakeRegistry()
+    run_loc = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    fake.data[run_loc] = [("OneDrive", '"C:\\Users\\bgl73\\OneDrive.exe" /background', 1)]
+    start_data = get_startup_items(env=env, backend=fake)
+    check("시작프로그램 읽기", len(start_data["run_registry"]) == 1, start_data["run_registry"])
+    first_item = (start_data["run_registry"] or [{}])[0]
+    check("사용자 Run 은 끌 수 있음", first_item.get("toggle_allowed") is True, first_item)
+    off = disable_startup_item(first_item, env=env, backend=fake)
+    check("시작프로그램 끄기", off.get("status") == "done", off)
+    check("끄면 원래 자리에서 사라짐", not fake.data.get(run_loc), fake.data.get(run_loc))
+    after = get_startup_items(env=env, backend=fake)
+    check("꺼 둔 항목으로 보임", len(after["disabled"]) == 1, after["disabled"])
+    again = enable_startup_item((after["disabled"] or [{}])[0], env=env, backend=fake)
+    check("시작프로그램 다시 켜기", again.get("status") == "done", again)
+    check("다시 켜면 원래 자리로", len(fake.data.get(run_loc) or []) == 1, fake.data.get(run_loc))
+    fake2 = _FakeRegistry()
+    fake2.data[r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run"] = [("X", "x.exe", 1)]
+    hklm_data = get_startup_items(env=env, backend=fake2)
+    check("공용(HKLM) 항목은 끄기 막힘",
+          (hklm_data["run_registry"] or [{}])[0].get("toggle_allowed") is False,
+          hklm_data["run_registry"])
+
+    # --- v1.0.2: 핵심 프로세스 종료 차단 ---
+    check("차단: explorer", is_protected_process("explorer.exe", 1234)[0])
+    check("차단: svchost", is_protected_process("svchost.exe", 1000)[0])
+    check("차단: System(PID 4)", is_protected_process("System", 4)[0])
+    check("차단: lsass", is_protected_process("lsass.exe", 700)[0])
+    check("허용: notepad", not is_protected_process("notepad", 4321)[0])
+    check("차단: 이 프로그램 자신", is_protected_process("python", os.getpid())[0])
+    check("PID 4 종료 시도 차단", kill_process(4, "System", dry_run=True)["status"] == "skipped")
+    check("일반 프로세스 시험 실행", kill_process(4321, "notepad", dry_run=True)["status"] == "done")
+
+    # --- v1.0.2: 설치된 프로그램 목록 ---
+    fake3 = _FakeRegistry()
+    uninst_base = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    fake3.data["sub:" + uninst_base] = ["{GUID-1}", "{GUID-2}"]
+    fake3.data[uninst_base + "\\{GUID-1}"] = [
+        ("DisplayName", "테스트 프로그램", 1),
+        ("DisplayVersion", "1.2.3", 1),
+        ("EstimatedSize", 524288, 4),
+        ("InstallDate", "20260102", 1),
+        ("UninstallString", "MsiExec.exe /I{GUID-1}", 1),
+    ]
+    fake3.data[uninst_base + "\\{GUID-2}"] = [("DisplayName", "숨김", 1),
+                                               ("SystemComponent", 1, 4)]
+    apps = list_installed_programs(backend=fake3)
+    check("설치 앱 목록(SystemComponent 제외)", apps["count"] == 1, apps)
+    first_app = (apps["items"] or [{}])[0]
+    check("설치 앱 용량", first_app.get("size_bytes") == 524288 * 1024, first_app.get("size_bytes"))
+    check("설치 앱 설치일", first_app.get("install_date") == "2026-01-02",
+          first_app.get("install_date"))
+    check("설치 앱 제거 명령", first_app.get("uninstall_allowed") is True, first_app.get("block_reason"))
+    msi_parts, _msi_why = uninstall_arguments({"uninstall_string": "MsiExec.exe /I{ABC}"})
+    check("msiexec /I 를 /X 로", bool(msi_parts) and "/X{ABC}" in msi_parts, msi_parts)
+    check("따옴표 명령 나누기",
+          split_windows_command(r'"C:\Program Files\a.exe" /x "b c"')
+          == [r"C:\Program Files\a.exe", "/x", "b c"],
+          split_windows_command(r'"C:\Program Files\a.exe" /x "b c"'))
+
+    # --- v1.0.2: 임시 파일 청소 ---
+    tmp2 = tempfile.mkdtemp(prefix="cm-temp-")
+    try:
+        old_file = os.path.join(tmp2, "old.tmp")
+        new_file = os.path.join(tmp2, "new.tmp")
+        with open(old_file, "wb") as f:
+            f.write(b"x" * 2048)
+        with open(new_file, "wb") as f:
+            f.write(b"y" * 1024)
+        past = time.time() - 7200
+        os.utime(old_file, (past, past))
+        env2 = dict(env)
+        env2["TEMP"] = tmp2
+        env2["TMP"] = tmp2
+        check("임시 폴더 안쪽은 청소 허용", is_temp_clean_path(old_file, env2))
+        check("시스템 폴더는 청소 차단", not is_temp_clean_path(r"C:\Windows\System32", env2))
+        check("임시 폴더 밖은 청소 차단", not is_temp_clean_path(r"C:\Users\bgl73\Documents", env2))
+        measured = scan_temp_targets(env2)
+        temp_entry = [t for t in measured if t["path"] == os.path.normpath(tmp2)]
+        check("임시 용량 재기", bool(temp_entry) and temp_entry[0]["bytes"] == 3072, temp_entry)
+        dry = clean_temp_folder(tmp2, mode="purge", env=env2, dry_run=True)
+        check("임시 청소 시험 실행", dry["deleted"] == 1 and os.path.exists(old_file), dry)
+        real = clean_temp_folder(tmp2, mode="purge", env=env2)
+        check("임시 청소 실제", real["deleted"] == 1 and not os.path.exists(old_file), real)
+        check("최근 파일은 남김", os.path.exists(new_file))
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+
+    # --- v1.0.2: 용량·오류 경고 ---
+    roomy = collect_alerts([{"root": "C:/", "kind": "fixed",
+                             "total_bytes": 256 * 1024 ** 3, "free_bytes": 100 * 1024 ** 3}],
+                           {"status": "ok", "total": 0, "items": [], "days": 7})
+    check("여유 충분하면 경고 없음", roomy["level"] == "ok", roomy)
+    tight = collect_alerts([{"root": "C:/", "kind": "fixed",
+                             "total_bytes": 256 * 1024 ** 3, "free_bytes": 5 * 1024 ** 3}],
+                           {"status": "ok", "total": 0, "items": [], "days": 7})
+    check("디스크 부족 경고", tight["level"] == "critical" and bool(tight["alerts"]), tight)
+    repeated = collect_alerts([{"root": "C:/", "kind": "fixed",
+                                "total_bytes": 256 * 1024 ** 3, "free_bytes": 100 * 1024 ** 3}],
+                              {"status": "ok", "total": 60, "days": 7,
+                               "items": [{"source": "App", "event_id": 1000}] * 12})
+    check("반복 오류 경고",
+          any(a.get("code") == "event_repeat" for a in repeated["alerts"]), repeated)
+
+    # --- v1.0.2: 통합 처방전 ---
+    recipe = normalize_command({"diagnosis_summary": "처방 시험", "items": [],
+                                "actions": [{"type": "flush_dns"},
+                                            {"type": "kill_process", "pid": 4321,
+                                             "name": "notepad"},
+                                            {"type": "kill_process", "pid": 4,
+                                             "name": "System"}]},
+                               env=env)
+    check("처방 파싱 3개", len(recipe["actions"]) == 3, recipe["actions"])
+    check("핵심 프로세스 처방은 막힘", recipe["actions"][2].get("executable") is False,
+          recipe["actions"][2])
+    run_all = run_prescription([], recipe["actions"], env=env, dry_run=True)
+    check("통합 처방 실행 결과", run_all["actions"]["requested_count"] == 3 and
+          run_all["actions"]["succeeded_count"] == 2, run_all["actions"])
+    check("처방 결과 하위 호환 키", all(k in run_all for k in ("mode", "results", "deletions",
+                                                           "actions", "total_freed_bytes")),
+          sorted(run_all.keys()))
+    blocked_recipe = normalize_command({"items": [],
+                                        "actions": [{"type": "clean_temp",
+                                                      "paths": ["C:\\Windows\\System32"]},
+                                                     {"type": "disable_startup", "name": "X",
+                                                      "location": "HKLM\\Run"}]},
+                                       env=env)
+    check("임시 폴더 밖 처방 청소 막힘",
+          blocked_recipe["actions"][0].get("executable") is False, blocked_recipe["actions"][0])
+    check("공용 시작프로그램 처방 막힘",
+          blocked_recipe["actions"][1].get("executable") is False, blocked_recipe["actions"][1])
+
     failed = [c for c in checks if not c[1]]
     if verbose:
         print("")
@@ -1996,6 +4141,47 @@ WARN = "#b3261e"
 OK = "#1b6e2f"
 
 
+def merge_process_rows(data):
+    """메모리 TOP 과 CPU TOP 을 PID 기준으로 합쳐 한 목록으로 만든다."""
+    if not isinstance(data, dict):
+        return []
+    rows = []
+    seen = set()
+    for key in ("top_memory", "top_cpu"):
+        for row in data.get(key) or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                pid = int(row.get("pid"))
+            except (TypeError, ValueError):
+                continue
+            if pid in seen:
+                continue
+            seen.add(pid)
+            try:
+                mem = float(row.get("mem_mb") or 0)
+            except (TypeError, ValueError):
+                mem = 0.0
+            try:
+                cpu = int(row.get("cpu_percent") or 0)
+            except (TypeError, ValueError):
+                cpu = 0
+            rows.append({"pid": pid, "name": str(row.get("name") or ""),
+                         "mem_mb": mem, "cpu_percent": cpu,
+                         "started": str(row.get("started") or "")})
+    rows.sort(key=lambda r: (-r["mem_mb"], -r["cpu_percent"], r["name"].lower()))
+    return rows
+
+
+def process_row_text(row):
+    bits = ["%s (PID %d)" % (row.get("name") or "?", int(row.get("pid") or 0)),
+            "메모리 %s" % ("%.0f MB" % float(row.get("mem_mb") or 0)),
+            "CPU %d%%" % int(row.get("cpu_percent") or 0)]
+    if row.get("started"):
+        bits.append("시작 " + str(row.get("started")))
+    return " · ".join(bits)
+
+
 class PCManagerApp(object):
     """천문사 PC 관리 창."""
 
@@ -2009,13 +4195,25 @@ class PCManagerApp(object):
         self.command = None
         self.command_path = None
         self.rows = []
+        self.extra_rows = []
         self.busy = False
+        self.proc_busy = False
         self.command_mtime = 0.0
         self.program_dir = os.path.dirname(os.path.abspath(__file__))
+        self.health = None
+        self.temp_targets = []
+        self.temp_rows = []
+        self.startup_rows = []
+        self.proc_rows = []
+        self.app_rows = []
+        self.apps = []
+        self.app_sort = "size"
+        self.loaded = {"temp": False, "startup": False, "apps": False}
+        self.family = "Malgun Gothic" if IS_WINDOWS else "Helvetica"
 
         root.title("%s v%s" % (PROGRAM_NAME, PROGRAM_VERSION))
-        root.geometry("1080x760")
-        root.minsize(880, 600)
+        root.geometry("1120x740")
+        root.minsize(900, 600)
         try:
             root.configure(bg=BG)
         except Exception:
@@ -2034,7 +4232,7 @@ class PCManagerApp(object):
             except Exception:
                 pass
         try:
-            family = "Malgun Gothic" if IS_WINDOWS else "Helvetica"
+            family = self.family
             style.configure(".", font=(family, 10), background=BG, foreground=INK)
             style.configure("TFrame", background=BG)
             style.configure("Card.TFrame", background=CARD, relief="flat")
@@ -2042,8 +4240,12 @@ class PCManagerApp(object):
             style.configure("Card.TLabel", background=CARD, foreground=INK)
             style.configure("Muted.TLabel", background=BG, foreground=MUTED)
             style.configure("CardMuted.TLabel", background=CARD, foreground=MUTED)
-            style.configure("Title.TLabel", font=(family, 15, "bold"), background=BG, foreground=INK)
-            style.configure("Section.TLabel", font=(family, 11, "bold"), background=CARD, foreground=INK)
+            style.configure("Title.TLabel", font=(family, 15, "bold"), background=BG,
+                            foreground=INK)
+            style.configure("Section.TLabel", font=(family, 11, "bold"), background=CARD,
+                            foreground=INK)
+            style.configure("TNotebook", background=BG, borderwidth=0)
+            style.configure("TNotebook.Tab", font=(family, 10, "bold"), padding=(14, 8))
             style.configure("TButton", font=(family, 10), padding=(10, 6))
             style.configure("Accent.TButton", font=(family, 11, "bold"), padding=(12, 8))
             style.configure("Danger.TButton", font=(family, 11, "bold"), padding=(12, 8))
@@ -2060,25 +4262,84 @@ class PCManagerApp(object):
         inner.pack(fill="both", expand=True, padx=pad, pady=pad)
         return outer, inner
 
-    def _build(self):
-        tk = self.tk
-        # 머리글
-        head = tk.Frame(self.root, bg=BG)
-        head.pack(fill="x", padx=16, pady=(14, 6))
-        tk.Label(head, text="%s v%s" % (PROGRAM_NAME, PROGRAM_VERSION),
-                 font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 16, "bold"),
-                 bg=BG, fg=INK).pack(side="left")
-        self.lbl_update = tk.Label(head, text="", bg=BG, fg=MUTED,
-                                   font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 9))
-        self.lbl_update.pack(side="right")
+    def _label(self, parent, text, size=10, bold=False, color=None, bg=CARD,
+               wrap=980, anchor="w", mono=False):
+        family = "Consolas" if (mono and IS_WINDOWS) else ("Courier" if mono else self.family)
+        weight = "bold" if bold else "normal"
+        return self.tk.Label(parent, text=text, bg=bg, fg=(color or INK), anchor=anchor,
+                             justify="left", wraplength=wrap,
+                             font=(family, size, weight))
 
-        # 공유함 줄
+    def _scroll_area(self, parent, height=None):
+        tk = self.tk
+        wrap = tk.Frame(parent, bg=CARD)
+        wrap.pack(fill="both", expand=True, pady=(6, 0))
+        canvas = tk.Canvas(wrap, bg=CARD, highlightthickness=0, bd=0)
+        scroll = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        if height:
+            try:
+                canvas.configure(height=int(height))
+            except Exception:
+                pass
+        inner = tk.Frame(canvas, bg=CARD)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda event, c=canvas: self._sync_scroll(c))
+        canvas.bind("<Configure>",
+                    lambda event, c=canvas, w=window: self._sync_width(c, w, event))
+        canvas.bind("<Enter>", lambda event, c=canvas: self._bind_wheel(c))
+        canvas.bind("<Leave>", lambda event: self._unbind_wheel())
+        return canvas, inner
+
+    def _build(self):
+        self._build_header()
+        self._build_share_bar()
+        self.notebook = self.ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=16, pady=(4, 6))
+        self.tab_diag = self.tk.Frame(self.notebook, bg=BG)
+        self.tab_clean = self.tk.Frame(self.notebook, bg=BG)
+        self.tab_apps = self.tk.Frame(self.notebook, bg=BG)
+        try:
+            self.notebook.add(self.tab_diag, text="① 진단 · 비서 처방")
+            self.notebook.add(self.tab_clean, text="② 찌꺼기 청소 · 응급복구")
+            self.notebook.add(self.tab_apps, text="③ 시작프로그램 · 프로세스 · 설치앱")
+            self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        except Exception:
+            pass
+        self._build_diag_tab()
+        self._build_clean_tab()
+        self._build_apps_tab()
+        self.lbl_status = self._label(self.root, "준비되었습니다.", size=10, color=MUTED,
+                                      bg=BG, wrap=1040)
+        self.lbl_status.pack(fill="x", padx=18, pady=(0, 8))
+
+    def _build_header(self):
+        tk = self.tk
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=16, pady=(14, 4))
+        tk.Label(head, text="%s v%s" % (PROGRAM_NAME, PROGRAM_VERSION),
+                 font=(self.family, 16, "bold"), bg=BG, fg=INK).pack(side="left")
+        self.btn_health = tk.Button(head, text="상태 다시 확인", command=self.on_check_health,
+                                    bg="#eceff3", fg=INK, relief="flat", bd=0, padx=10, pady=4)
+        self.btn_health.pack(side="right")
+        self.lbl_update = tk.Label(head, text="", bg=BG, fg=MUTED,
+                                   font=(self.family, 9))
+        self.lbl_update.pack(side="right", padx=(0, 10))
+        self.banner = tk.Label(self.root, text="", bg=BG, fg=WARN, anchor="w", justify="left",
+                               wraplength=1060, padx=14, pady=0,
+                               font=(self.family, 10, "bold"))
+        self.banner.pack(fill="x", padx=16)
+
+    def _build_share_bar(self):
+        tk = self.tk
         share_card, share_in = self._card(self.root, pad=10)
-        share_card.pack(fill="x", padx=16, pady=(0, 8))
+        share_card.pack(fill="x", padx=16, pady=(4, 6))
         line1 = tk.Frame(share_in, bg=CARD)
         line1.pack(fill="x")
         tk.Label(line1, text="공유함", bg=CARD, fg=INK,
-                 font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 10, "bold")).pack(side="left")
+                 font=(self.family, 10, "bold")).pack(side="left")
         self.lbl_share = tk.Label(line1, text="찾는 중…", bg=CARD, fg=MUTED, anchor="w",
                                   justify="left", wraplength=620)
         self.lbl_share.pack(side="left", padx=(8, 8), fill="x", expand=True)
@@ -2099,96 +4360,251 @@ class PCManagerApp(object):
         self.lbl_last_report = tk.Label(line2, text="", bg=CARD, fg=MUTED)
         self.lbl_last_report.pack(side="right")
 
-        # 진단
-        diag_card, diag_in = self._card(self.root)
-        diag_card.pack(fill="x", padx=16, pady=(0, 8))
+    # ① 진단 · 비서 처방 --------------------------------------------------
+    def _build_diag_tab(self):
+        tk = self.tk
+        parent = self.tab_diag
+
+        diag_card, diag_in = self._card(parent)
+        diag_card.pack(fill="x", padx=16, pady=(8, 6))
         row = tk.Frame(diag_in, bg=CARD)
         row.pack(fill="x")
         tk.Label(row, text="1. 진단 보고서", bg=CARD, fg=INK,
-                 font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 11, "bold")).pack(side="left")
+                 font=(self.family, 11, "bold")).pack(side="left")
         self.btn_scan = tk.Button(row, text="진단 보고서 보내기", command=self.on_scan,
                                   bg=ACCENT, fg="white", relief="flat", bd=0,
-                                  padx=16, pady=7,
-                                  font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 10, "bold"))
+                                  padx=16, pady=7, font=(self.family, 10, "bold"))
         self.btn_scan.pack(side="right")
         self.progress = self.ttk.Progressbar(diag_in, mode="indeterminate")
         self.progress.pack(fill="x", pady=(8, 4))
-        self.lbl_scan = tk.Label(diag_in, text="이 PC의 용량·프로그램·오류 기록을 정리해 비서에게 보냅니다. (1~3분)",
-                                 bg=CARD, fg=MUTED, anchor="w", justify="left", wraplength=980)
+        self.lbl_scan = self._label(
+            diag_in, "이 PC의 용량·프로그램·오류 기록을 정리해 비서에게 보냅니다. (1~3분)",
+            size=10, color=MUTED, wrap=980)
         self.lbl_scan.pack(fill="x")
 
-        # 비서 지시
-        cmd_card, cmd_in = self._card(self.root)
-        cmd_card.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        cmd_card, cmd_in = self._card(parent)
+        cmd_card.pack(fill="both", expand=True, padx=16, pady=(0, 6))
         row2 = tk.Frame(cmd_in, bg=CARD)
         row2.pack(fill="x")
-        tk.Label(row2, text="2. 비서가 보낸 정리 지시", bg=CARD, fg=INK,
-                 font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 11, "bold")).pack(side="left")
+        tk.Label(row2, text="2. 비서가 보낸 처방", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
         self.btn_refresh_cmd = tk.Button(row2, text="지시 새로고침", command=self.on_refresh_command,
-                                         bg="#eceff3", fg=INK, relief="flat", bd=0, padx=12, pady=5)
+                                         bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                         padx=12, pady=5)
         self.btn_refresh_cmd.pack(side="right")
         self.lbl_cmd_meta = tk.Label(row2, text="", bg=CARD, fg=MUTED)
         self.lbl_cmd_meta.pack(side="right", padx=(0, 10))
 
         self.txt_summary = tk.Text(cmd_in, height=4, wrap="word", bd=0, relief="flat",
                                    bg="#fbfcfd", fg=INK, padx=8, pady=6,
-                                   font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 10))
+                                   font=(self.family, 10))
         self.txt_summary.pack(fill="x", pady=(8, 8))
         self.txt_summary.configure(state="disabled")
 
-        list_wrap = tk.Frame(cmd_in, bg=CARD)
-        list_wrap.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(list_wrap, bg=CARD, highlightthickness=0, bd=0)
-        scroll = tk.Scrollbar(list_wrap, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.items_frame = tk.Frame(self.canvas, bg=CARD)
-        self.canvas_window = self.canvas.create_window((0, 0), window=self.items_frame, anchor="nw")
-        self.items_frame.bind("<Configure>", self._on_items_configure)
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
-        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+        self.canvas, self.items_frame = self._scroll_area(cmd_in)
 
-        # 실행
-        act_card, act_in = self._card(self.root)
-        act_card.pack(fill="x", padx=16, pady=(0, 14))
+        act_card, act_in = self._card(parent)
+        act_card.pack(fill="x", padx=16, pady=(0, 10))
         row3 = tk.Frame(act_in, bg=CARD)
         row3.pack(fill="x")
-        tk.Label(row3, text="3. 확인 후 삭제", bg=CARD, fg=INK,
-                 font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 11, "bold")).pack(side="left")
+        tk.Label(row3, text="3. 확인 후 실행", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_run = tk.Button(row3, text="선택한 처방 실행", command=self.on_run_prescription,
+                                 bg=ACCENT, fg="white", relief="flat", bd=0, padx=16, pady=7,
+                                 font=(self.family, 10, "bold"))
+        self.btn_run.pack(side="right")
         self.btn_delete = tk.Button(row3, text="선택 항목 휴지통으로 삭제", command=self.on_delete,
-                                    bg=WARN, fg="white", relief="flat", bd=0, padx=16, pady=7,
-                                    font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 10, "bold"))
-        self.btn_delete.pack(side="right")
+                                    bg=WARN, fg="white", relief="flat", bd=0, padx=14, pady=7,
+                                    font=(self.family, 10, "bold"))
+        self.btn_delete.pack(side="right", padx=(0, 8))
         self.btn_update = tk.Button(row3, text="업데이트 확인", command=self.on_check_update,
                                     bg="#eceff3", fg=INK, relief="flat", bd=0, padx=12, pady=6)
         self.btn_update.pack(side="right", padx=(0, 8))
-        self.lbl_selection = tk.Label(act_in, text="선택된 항목이 없습니다.", bg=CARD, fg=MUTED,
-                                      anchor="w", justify="left", wraplength=980)
+        self.lbl_selection = self._label(act_in, "선택된 항목이 없습니다.", size=10,
+                                         color=MUTED, wrap=1000)
         self.lbl_selection.pack(fill="x", pady=(8, 0))
-        self.lbl_status = tk.Label(self.root, text="준비되었습니다.", bg=BG, fg=MUTED, anchor="w",
-                                   justify="left", wraplength=1020)
-        self.lbl_status.pack(fill="x", padx=18, pady=(0, 8))
 
-    def _on_items_configure(self, event=None):
+    # ② 찌꺼기 청소 · 응급복구 ---------------------------------------------
+    def _build_clean_tab(self):
+        tk = self.tk
+        parent = self.tab_clean
+
+        temp_card, temp_in = self._card(parent)
+        temp_card.pack(fill="both", expand=True, padx=16, pady=(8, 6))
+        row = tk.Frame(temp_in, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="임시 파일 · 브라우저 캐시", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_temp_clean = tk.Button(row, text="선택 폴더 비우기", command=self.on_clean_temp,
+                                        bg=ACCENT, fg="white", relief="flat", bd=0,
+                                        padx=16, pady=7, font=(self.family, 10, "bold"))
+        self.btn_temp_clean.pack(side="right")
+        self.btn_temp_scan = tk.Button(row, text="용량 새로 재기", command=self.on_scan_temp,
+                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                       padx=12, pady=6)
+        self.btn_temp_scan.pack(side="right", padx=(0, 8))
+        self.lbl_temp_total = self._label(temp_in, "아직 재지 않았습니다. [용량 새로 재기]를 눌러 주세요.",
+                                          size=10, color=MUTED, wrap=1000)
+        self.lbl_temp_total.pack(fill="x", pady=(6, 0))
+        self.temp_canvas, self.temp_frame = self._scroll_area(temp_in, height=170)
+        self.var_purge = tk.IntVar(value=0)
+        tk.Checkbutton(temp_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음 — 빠름)",
+                       variable=self.var_purge, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(anchor="w", pady=(6, 0))
+        self.lbl_temp_note = self._label(
+            temp_in,
+            "· 지우는 것은 폴더 안의 내용뿐이고 폴더 자체는 남깁니다.\n"
+            "· 최근 1시간 안에 쓴 파일과 브라우저가 쓰고 있는 파일은 건너뜁니다(오류 없이).",
+            size=9, color=MUTED, wrap=1000)
+        self.lbl_temp_note.pack(fill="x", pady=(4, 0))
+
+        fix_card, fix_in = self._card(parent)
+        fix_card.pack(fill="x", padx=16, pady=(0, 10))
+        row2 = tk.Frame(fix_in, bg=CARD)
+        row2.pack(fill="x")
+        tk.Label(row2, text="응급 복구 (먹통일 때)", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_flush = tk.Button(row2, text="인터넷 DNS 초기화", command=self.on_flush_dns,
+                                   bg="#eceff3", fg=INK, relief="flat", bd=0, padx=12, pady=6)
+        self.btn_flush.pack(side="right", padx=(6, 0))
+        self.btn_explorer = tk.Button(row2, text="탐색기 다시 시작", command=self.on_restart_explorer,
+                                      bg="#eceff3", fg=INK, relief="flat", bd=0, padx=12, pady=6)
+        self.btn_explorer.pack(side="right", padx=(6, 0))
+        self.btn_sfc = tk.Button(row2, text="시스템 파일 검사", command=self.on_sfc,
+                                 bg="#eceff3", fg=INK, relief="flat", bd=0, padx=12, pady=6)
+        self.btn_sfc.pack(side="right")
+        self.lbl_repair = self._label(
+            fix_in,
+            "· DNS 초기화: 인터넷 주소가 안 열릴 때 (ipconfig /flushdns)\n"
+            "· 탐색기 다시 시작: 작업 표시줄·바탕 화면이 멈췄을 때 (화면이 한 번 깜빡입니다)\n"
+            "· 시스템 파일 검사: 윈도우가 자꾸 오류를 낼 때 (관리자 권한 확인 창이 뜹니다, 10~30분)",
+            size=9, color=MUTED, wrap=1000)
+        self.lbl_repair.pack(fill="x", pady=(8, 0))
+
+    # ③ 시작프로그램 · 프로세스 · 설치 앱 -----------------------------------
+    def _build_apps_tab(self):
+        tk = self.tk
+        parent = self.tab_apps
+
+        start_card, start_in = self._card(parent)
+        start_card.pack(fill="both", expand=True, padx=16, pady=(8, 6))
+        row = tk.Frame(start_in, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="시작 프로그램", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_startup_refresh = tk.Button(row, text="새로고침", command=self.on_refresh_startup,
+                                             bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                             padx=12, pady=5)
+        self.btn_startup_refresh.pack(side="right")
+        self.lbl_startup_meta = tk.Label(row, text="", bg=CARD, fg=MUTED)
+        self.lbl_startup_meta.pack(side="right", padx=(0, 10))
+        self.startup_canvas, self.startup_frame = self._scroll_area(start_in, height=140)
+
+        proc_card, proc_in = self._card(parent)
+        proc_card.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        row2 = tk.Frame(proc_in, bg=CARD)
+        row2.pack(fill="x")
+        tk.Label(row2, text="프로세스 (메모리·CPU 많이 쓰는 것)", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_kill = tk.Button(row2, text="선택 프로세스 끝내기", command=self.on_kill_process,
+                                  bg=WARN, fg="white", relief="flat", bd=0, padx=14, pady=7,
+                                  font=(self.family, 10, "bold"))
+        self.btn_kill.pack(side="right")
+        self.btn_proc_refresh = tk.Button(row2, text="새로고침", command=self.on_refresh_processes,
+                                          bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                          padx=12, pady=6)
+        self.btn_proc_refresh.pack(side="right", padx=(0, 8))
+        self.var_auto = tk.IntVar(value=1)
+        tk.Checkbutton(row2, text="자동 새로고침(8초)", variable=self.var_auto, bg=CARD,
+                       activebackground=CARD, font=(self.family, 9)).pack(side="right", padx=(0, 10))
+        self.lbl_proc_meta = self._label(proc_in, "", size=9, color=MUTED, wrap=1000)
+        self.lbl_proc_meta.pack(fill="x", pady=(4, 0))
+        self.proc_canvas, self.proc_frame = self._scroll_area(proc_in, height=140)
+
+        app_card, app_in = self._card(parent)
+        app_card.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        row3 = tk.Frame(app_in, bg=CARD)
+        row3.pack(fill="x")
+        tk.Label(row3, text="설치된 프로그램", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_apps_features = tk.Button(row3, text="앱 및 기능 열기", command=self.on_open_apps_features,
+                                           bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                           padx=12, pady=5)
+        self.btn_apps_features.pack(side="right")
+        self.btn_apps_load = tk.Button(row3, text="목록 불러오기", command=self.on_load_apps,
+                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                       padx=12, pady=5)
+        self.btn_apps_load.pack(side="right", padx=(0, 8))
+        self.btn_sort_size = tk.Button(row3, text="용량순", command=lambda: self.on_sort_apps("size"),
+                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                       padx=10, pady=4)
+        self.btn_sort_size.pack(side="right", padx=(0, 6))
+        self.btn_sort_date = tk.Button(row3, text="설치일순", command=lambda: self.on_sort_apps("date"),
+                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                       padx=10, pady=4)
+        self.btn_sort_date.pack(side="right", padx=(0, 6))
+        self.btn_sort_name = tk.Button(row3, text="이름순", command=lambda: self.on_sort_apps("name"),
+                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                       padx=10, pady=4)
+        self.btn_sort_name.pack(side="right", padx=(0, 6))
+        self.lbl_apps_meta = self._label(app_in, "", size=9, color=MUTED, wrap=1000)
+        self.lbl_apps_meta.pack(fill="x", pady=(4, 0))
+        self.apps_canvas, self.apps_frame = self._scroll_area(app_in, height=150)
+
+    # -- 스크롤 도우미 ----------------------------------------------------
+    def _sync_scroll(self, canvas):
         try:
-            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+            canvas.configure(scrollregion=canvas.bbox("all"))
         except Exception:
             pass
 
-    def _on_canvas_configure(self, event=None):
+    def _sync_width(self, canvas, window, event=None):
         try:
-            self.canvas.itemconfigure(self.canvas_window, width=event.width)
+            canvas.itemconfigure(window, width=event.width)
         except Exception:
             pass
 
-    def _on_wheel(self, event):
+    def _bind_wheel(self, canvas):
+        try:
+            self.canvas.bind_all("<MouseWheel>", lambda event: self._wheel(canvas, event))
+        except Exception:
+            pass
+
+    def _unbind_wheel(self):
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+
+    def _wheel(self, canvas, event):
         try:
             delta = int(-1 * (event.delta / 120)) if IS_WINDOWS else int(-1 * event.delta)
-            self.canvas.yview_scroll(delta, "units")
+            canvas.yview_scroll(delta, "units")
         except Exception:
             pass
+
+    def _on_items_configure(self, event=None):
+        self._sync_scroll(self.canvas)
+
+    def _on_canvas_configure(self, event=None):
+        self._sync_width(self.canvas, self.canvas_window, event)
+
+    def _on_wheel(self, event):
+        self._wheel(self.canvas, event)
+
+    def _on_tab_changed(self, event=None):
+        try:
+            index = int(self.notebook.index("current"))
+        except Exception:
+            return
+        if index == 1 and not self.loaded["temp"]:
+            self.on_scan_temp()
+        elif index == 2:
+            if not self.loaded["startup"]:
+                self.on_refresh_startup()
+            if not self.loaded["apps"]:
+                self.on_load_apps()
+            self.on_refresh_processes(silent=True)
 
     # -- 상태 표시 --------------------------------------------------------
     def set_status(self, text, color=MUTED):
@@ -2200,12 +4616,14 @@ class PCManagerApp(object):
     def set_busy(self, busy, message=None):
         self.busy = busy
         state = "disabled" if busy else "normal"
-        for btn in (getattr(self, "btn_scan", None), getattr(self, "btn_delete", None),
-                    getattr(self, "btn_update", None), getattr(self, "btn_refresh_cmd", None),
-                    getattr(self, "btn_pick", None), getattr(self, "btn_find", None)):
+        for name in ("btn_scan", "btn_delete", "btn_run", "btn_update", "btn_refresh_cmd",
+                     "btn_pick", "btn_find", "btn_temp_scan", "btn_temp_clean", "btn_flush",
+                     "btn_explorer", "btn_sfc", "btn_startup_refresh", "btn_proc_refresh",
+                     "btn_kill", "btn_apps_load", "btn_apps_features", "btn_health"):
+            button = getattr(self, name, None)
             try:
-                if btn is not None:
-                    btn.configure(state=state)
+                if button is not None:
+                    button.configure(state=state)
             except Exception:
                 pass
         if busy:
@@ -2229,7 +4647,39 @@ class PCManagerApp(object):
         if "--no-update" not in sys.argv:
             threading.Thread(target=self._auto_update, daemon=True).start()
         threading.Thread(target=self._env_check, daemon=True).start()
+        threading.Thread(target=self._health_worker, daemon=True).start()
+        threading.Thread(target=self._startup_worker, daemon=True).start()
         self._poll_command()
+        self._auto_proc_tick()
+
+    def _health_worker(self):
+        try:
+            health = quick_health()
+        except Exception as exc:
+            log_line("상태 확인 실패: %s" % exc)
+            return
+        self._ui(self._show_health, health)
+
+    def on_check_health(self):
+        self.set_status("디스크와 오류 기록을 확인하는 중입니다…")
+        threading.Thread(target=self._health_worker, daemon=True).start()
+
+    def _show_health(self, health):
+        self.health = health
+        text = alert_banner_text(health)
+        try:
+            if text:
+                critical = any(a.get("level") == "critical" for a in health.get("alerts") or [])
+                self.banner.configure(text=text, pady=8,
+                                      bg=("#fde7e9" if critical else "#fff4e5"),
+                                      fg=(WARN if critical else "#8a5a00"))
+                if not self.busy:
+                    self.set_status("위쪽 경고를 확인해 주세요. 자세한 내용은 [진단 보고서 보내기]로 보냅니다.",
+                                    WARN if critical else "#8a5a00")
+            else:
+                self.banner.configure(text="", bg=BG, pady=0)
+        except Exception:
+            pass
 
     def _env_check(self):
         try:
@@ -2396,8 +4846,15 @@ class PCManagerApp(object):
             disk_text += " %s %s 사용(%s 남음)" % (d.get("root", ""), d.get("percent_used", "?"),
                                                   d.get("free_human", "?"))
         self._refresh_last_report()
-        self.set_status("진단 보고서를 공유함에 올렸습니다: %s\n이제 비서에게 \"진단 보고서 확인해 봐\"라고 말씀해 주세요."
-                        % path, OK)
+        health = report.get("health") or {}
+        if health:
+            self._show_health(health)
+        added = ""
+        alerts = report.get("alerts") or []
+        if alerts:
+            added = " 경고 %d건도 함께 담았습니다." % len(alerts)
+        self.set_status("진단 보고서를 공유함에 올렸습니다: %s%s\n이제 비서에게 "
+                        "\"진단 보고서 확인해 봐\"라고 말씀해 주세요." % (path, added), OK)
         try:
             self.lbl_scan.configure(text="마지막 진단: %s ·%s" % (
                 datetime.datetime.now().strftime("%m-%d %H:%M"), disk_text), fg=MUTED)
@@ -2435,8 +4892,22 @@ class PCManagerApp(object):
         self._render_command(command)
         if not quiet:
             count = len(command.get("items") or [])
-            self.set_status("비서의 지시를 읽었습니다. 항목 %d개. 확인할 것만 체크한 뒤 [선택 항목 휴지통으로 삭제]를 눌러 주세요."
-                            % count)
+            actions = len(command.get("actions") or [])
+            tail = ("추가 조치 %d개" % actions) if actions else "추가 조치 없음"
+            self.set_status(
+                "비서의 처방을 읽었습니다. 휴지통 항목 %d개 · %s. 확인할 것만 체크한 뒤 "
+                "[선택한 처방 실행]을 눌러 주세요." % (count, tail))
+
+    def _clear_rows(self):
+        for row in (self.rows or []) + (self.extra_rows or []):
+            frame = row.get("frame") if isinstance(row, dict) else row
+            try:
+                if frame is not None:
+                    frame.destroy()
+            except Exception:
+                pass
+        self.rows = []
+        self.extra_rows = []
 
     def _render_empty(self):
         try:
@@ -2450,12 +4921,7 @@ class PCManagerApp(object):
             self.lbl_cmd_meta.configure(text="")
         except Exception:
             pass
-        for row in self.rows:
-            try:
-                row["frame"].destroy()
-            except Exception:
-                pass
-        self.rows = []
+        self._clear_rows()
         self.lbl_selection.configure(text="선택된 항목이 없습니다.", fg=MUTED)
 
     def _render_command(self, command):
@@ -2474,17 +4940,13 @@ class PCManagerApp(object):
         except Exception:
             pass
 
-        for row in self.rows:
-            try:
-                row["frame"].destroy()
-            except Exception:
-                pass
-        self.rows = []
+        self._clear_rows()
 
         items = command.get("items") or []
-        if not items:
+        actions = command.get("actions") or []
+        if not items and not actions:
             label = self.tk.Label(self.items_frame,
-                                  text="이번 지시에는 정리할 항목이 없습니다.",
+                                  text="이번 지시에는 정리할 항목도 추가 조치도 없습니다.",
                                   bg=CARD, fg=MUTED, anchor="w", justify="left")
             label.pack(fill="x", pady=6)
             self.rows.append({"frame": label, "var": None, "item": None})
@@ -2500,6 +4962,19 @@ class PCManagerApp(object):
                                  bg=CARD, fg=MUTED, anchor="w")
             more.pack(fill="x", pady=(4, 0))
             self.rows.append({"frame": more, "var": None, "item": None})
+
+        if actions:
+            spacer = self.tk.Label(self.items_frame, text="", bg=CARD)
+            spacer.pack(fill="x", pady=(10, 0))
+            self.extra_rows.append({"frame": spacer})
+            head = self.tk.Label(self.items_frame,
+                                 text="추가 조치 — 체크한 것만 실행됩니다",
+                                 bg=CARD, fg=INK, anchor="w",
+                                 font=(self.family, 10, "bold"))
+            head.pack(fill="x")
+            self.extra_rows.append({"frame": head})
+            for action in actions[:ACTION_MAX]:
+                self._add_action_row(action)
         self._update_selection_summary()
 
     def _add_row(self, item):
@@ -2519,10 +4994,9 @@ class PCManagerApp(object):
         badge = "[안전]" if item.get("safety") == "safe" else "[확인 필요]"
         color = OK if item.get("safety") == "safe" else "#8a5a00"
         tk.Label(head, text="%s  %s" % (item.get("size_human") or "-", badge),
-                 bg=CARD, fg=color, font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 9, "bold")
-                 ).pack(side="left")
+                 bg=CARD, fg=color, font=(self.family, 9, "bold")).pack(side="left")
         tk.Label(head, text="  #%s" % item.get("id"), bg=CARD, fg=MUTED,
-                 font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 9)).pack(side="left")
+                 font=(self.family, 9)).pack(side="left")
         path_label = tk.Label(body, text=item.get("path") or "(경로 없음)", bg=CARD, fg=INK,
                               anchor="w", justify="left", wraplength=850,
                               font=("Consolas" if IS_WINDOWS else "Courier", 9))
@@ -2533,8 +5007,41 @@ class PCManagerApp(object):
         if reason:
             tk.Label(body, text=reason, bg=CARD, fg=(WARN if not deletable else MUTED),
                      anchor="w", justify="left", wraplength=850,
-                     font=("Malgun Gothic" if IS_WINDOWS else "Helvetica", 9)).pack(fill="x")
+                     font=(self.family, 9)).pack(fill="x")
         self.rows.append({"frame": frame, "var": var, "item": item, "check": check})
+
+    def _add_action_row(self, action):
+        tk = self.tk
+        frame = tk.Frame(self.items_frame, bg=CARD)
+        frame.pack(fill="x", pady=2)
+        runnable = bool(action.get("executable"))
+        var = tk.IntVar(value=1 if (action.get("default_checked") and runnable) else 0)
+        check = tk.Checkbutton(frame, variable=var, bg=CARD, activebackground=CARD,
+                               state=("normal" if runnable else "disabled"),
+                               command=self._update_selection_summary)
+        check.pack(side="left", anchor="n", pady=(2, 0))
+        body = tk.Frame(frame, bg=CARD)
+        body.pack(side="left", fill="x", expand=True)
+        head = tk.Frame(body, bg=CARD)
+        head.pack(fill="x")
+        badge = "[안전]" if action.get("safety") == "safe" else "[확인 필요]"
+        color = OK if action.get("safety") == "safe" else "#8a5a00"
+        tk.Label(head, text="%s  %s" % (action.get("title") or "조치", badge),
+                 bg=CARD, fg=color, font=(self.family, 9, "bold")).pack(side="left")
+        tk.Label(head, text="  #%s" % action.get("id"), bg=CARD, fg=MUTED,
+                 font=(self.family, 9)).pack(side="left")
+        detail = action.get("detail") or ""
+        if not runnable:
+            detail = "실행 불가 — " + (action.get("blocked_reason") or "안전장치에 걸렸습니다.")
+        tk.Label(body, text=detail, bg=CARD, fg=(WARN if not runnable else INK), anchor="w",
+                 justify="left", wraplength=850,
+                 font=(self.family, 9)).pack(fill="x")
+        if action.get("reason"):
+            tk.Label(body, text=action.get("reason"), bg=CARD, fg=MUTED, anchor="w",
+                     justify="left", wraplength=850,
+                     font=(self.family, 9)).pack(fill="x")
+        self.extra_rows.append({"frame": frame, "var": var, "item": action, "check": check,
+                                "kind": "action"})
 
     def _selected_items(self):
         out = []
@@ -2550,23 +5057,45 @@ class PCManagerApp(object):
                 continue
         return out
 
+    def _selected_actions(self):
+        out = []
+        for row in self.extra_rows:
+            if row.get("kind") != "action":
+                continue
+            var = row.get("var")
+            item = row.get("item")
+            if var is None or item is None:
+                continue
+            try:
+                if int(var.get()) == 1 and item.get("executable"):
+                    out.append(item)
+            except Exception:
+                continue
+        return out
+
     def _update_selection_summary(self):
         try:
             selected = self._selected_items()
-            if not selected:
+            actions = self._selected_actions()
+            if not selected and not actions:
                 self.lbl_selection.configure(text="선택된 항목이 없습니다.", fg=MUTED)
                 return
+            parts = []
             total = sum(int(i.get("size_bytes") or 0) for i in selected)
+            if selected:
+                parts.append("휴지통으로 %d개 (%s)" % (len(selected), human_bytes(total)))
+            if actions:
+                parts.append("추가 조치 %d개 (%s)" % (len(actions),
+                                                    ", ".join(a.get("title") or "" for a in actions)[:90]))
+            text = "선택: " + " + ".join(parts)
             blocked = [i for i in selected if not i.get("deletable")]
-            text = "선택 %d개 · 합계 %s (휴지통으로 옮깁니다. 영구 삭제가 아닙니다.)" % (
-                len(selected), human_bytes(total))
             if blocked:
                 text += "  ※ 삭제 불가 항목 %d개는 실행에서 빠집니다." % len(blocked)
             self.lbl_selection.configure(text=text, fg=INK)
         except Exception:
             pass
 
-    # -- 삭제 ------------------------------------------------------------
+    # -- 삭제 / 처방 실행 -------------------------------------------------
     def on_delete(self):
         if self.busy:
             return
@@ -2600,6 +5129,17 @@ class PCManagerApp(object):
         finally:
             self._ui(self.set_busy, False)
 
+    def _drop_done_from_command(self, result):
+        done_ids = set()
+        for row in result.get("results") or []:
+            if row.get("status") == "deleted":
+                done_ids.add(str(row.get("id")))
+        if done_ids and self.command:
+            remaining = [i for i in (self.command.get("items") or [])
+                         if str(i.get("id")) not in done_ids]
+            self.command["items"] = remaining
+            self._render_command(self.command)
+
     def _delete_done(self, result, path):
         ok = result.get("succeeded_count", 0)
         fail = result.get("failed_count", 0)
@@ -2607,15 +5147,7 @@ class PCManagerApp(object):
         self.set_status("휴지통으로 %d개 옮김(%s). 실패 %d개, 건너뜀 %d개. 결과를 공유함에 기록했습니다."
                         % (ok, result.get("total_freed_human", "-"), fail, skipped),
                         OK if not fail else WARN)
-        # 지운 항목은 목록에서 뺀다
-        done_ids = set()
-        for r in result.get("results") or []:
-            if r.get("status") == "deleted":
-                done_ids.add(str(r.get("id")))
-        if done_ids and self.command:
-            remaining = [i for i in (self.command.get("items") or []) if str(i.get("id")) not in done_ids]
-            self.command["items"] = remaining
-            self._render_command(self.command)
+        self._drop_done_from_command(result)
         if fail:
             messages = [r for r in (result.get("results") or []) if r.get("status") == "failed"][:5]
             detail = "\n".join("%s — %s" % (r.get("path"), r.get("message")) for r in messages)
@@ -2625,6 +5157,94 @@ class PCManagerApp(object):
     def _delete_failed(self, message):
         self.set_status("삭제 중 문제가 생겼습니다: %s" % message, WARN)
         self.messagebox.showerror("삭제 실패", message)
+
+    def on_run_prescription(self):
+        if self.busy:
+            return
+        share = self.share_dir or find_share_dir()
+        if not share:
+            self.messagebox.showwarning("공유함 없음", "공유함 폴더를 먼저 찾아 주세요.")
+            return
+        items = [i for i in self._selected_items() if i.get("deletable")]
+        actions = self._selected_actions()
+        if not items and not actions:
+            self.messagebox.showinfo("선택 없음", "실행할 항목이나 조치를 먼저 체크해 주세요.")
+            return
+        lines = []
+        if items:
+            total = sum(int(i.get("size_bytes") or 0) for i in items)
+            lines.append("· 휴지통으로 옮기기: %d개 (합계 %s)" % (len(items), human_bytes(total)))
+        for action in actions:
+            lines.append("· %s — %s" % (action.get("title"), action.get("detail") or ""))
+        if not self.messagebox.askyesno(
+                "선택한 처방을 실행할까요?",
+                "다음을 실행합니다.\n\n%s\n\n"
+                "휴지통으로 옮긴 것은 되살릴 수 있고, 결과는 공유함에 기록되어 비서도 확인합니다.\n"
+                "진행할까요?" % "\n".join(lines)):
+            return
+        self.set_busy(True, "선택한 처방을 실행하는 중입니다…")
+        threading.Thread(target=self._prescription_worker, args=(items, actions, share),
+                         daemon=True).start()
+
+    def _prescription_worker(self, items, actions, share):
+        try:
+            result = run_prescription(items, actions, share, self.program_dir)
+            path = write_result_file(result, share, self.command)
+            self._ui(self._prescription_done, result, path)
+        except Exception as exc:
+            log_line("처방 실행 실패: %s\n%s" % (exc, traceback.format_exc()))
+            self._ui(self._prescription_failed, str(exc))
+        finally:
+            self._ui(self.set_busy, False)
+
+    def _prescription_done(self, result, path):
+        act = result.get("actions") or {}
+        del_ok = int(result.get("succeeded_count") or 0)
+        del_fail = int(result.get("failed_count") or 0)
+        act_ok = int(act.get("succeeded_count") or 0)
+        act_fail = int(act.get("failed_count") or 0)
+        act_skip = int(act.get("skipped_count") or 0)
+        bits = []
+        if del_ok or del_fail:
+            bits.append("휴지통 %d개(%s) 옮김, 실패 %d개"
+                        % (del_ok, result.get("total_freed_human", "-"), del_fail))
+        if act.get("requested_count"):
+            bits.append("추가 조치 성공 %d개, 실패 %d개, 건너뜀 %d개"
+                        % (act_ok, act_fail, act_skip))
+        if not bits:
+            bits.append("실행한 것이 없습니다")
+        self.set_busy(False)
+        self.set_status(" · ".join(bits) + " — 결과를 공유함에 기록했습니다.",
+                        OK if not (del_fail or act_fail) else WARN)
+
+        if self.command:
+            gone_items = {str(r.get("id")) for r in (result.get("results") or [])
+                          if r.get("status") == "deleted"}
+            gone_actions = {str(r.get("id")) for r in (act.get("results") or [])
+                            if r.get("status") in ("done", "skipped")}
+            self.command["items"] = [i for i in (self.command.get("items") or [])
+                                     if str(i.get("id")) not in gone_items]
+            self.command["actions"] = [a for a in (self.command.get("actions") or [])
+                                       if str(a.get("id")) not in gone_actions]
+            self._render_command(self.command)
+
+        problems = []
+        for row in (result.get("results") or []):
+            if row.get("status") == "failed":
+                problems.append("%s — %s" % (row.get("path"), row.get("message")))
+        for row in (act.get("results") or []):
+            if row.get("status") == "failed":
+                problems.append("%s — %s" % (row.get("title"), row.get("message")))
+        if problems:
+            self.messagebox.showwarning("일부만 끝냈습니다",
+                                        "다음 작업이 실패했습니다.\n\n" + "\n".join(problems[:6]))
+        if act.get("requested_count"):
+            self.on_refresh_startup(quiet=True)
+            self.on_refresh_processes(quiet=True)
+
+    def _prescription_failed(self, message):
+        self.set_status("처방 실행 중 문제가 생겼습니다: %s" % message, WARN)
+        self.messagebox.showerror("처방 실행 실패", message)
 
     # -- 업데이트 --------------------------------------------------------
     def on_check_update(self):
@@ -2671,6 +5291,596 @@ class PCManagerApp(object):
         else:
             self.messagebox.showerror("업데이트 실패", result.get("message") or "알 수 없는 오류")
 
+    # -- ② 임시 파일 청소 --------------------------------------------------
+    def on_scan_temp(self):
+        if self.busy:
+            return
+        self.set_busy(True, "임시 파일·캐시 폴더의 용량을 재는 중입니다…")
+        threading.Thread(target=self._scan_temp_worker, daemon=True).start()
+
+    def _scan_temp_worker(self):
+        try:
+            targets = scan_temp_targets()
+        except Exception as exc:
+            log_line("임시 파일 측정 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "임시 파일 용량을 재지 못했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._scan_temp_done, targets)
+
+    def _scan_temp_done(self, targets):
+        self.loaded["temp"] = True
+        self.temp_targets = targets
+        self._render_temp(targets)
+        self.set_busy(False)
+        total = temp_targets_total(targets)
+        self.set_status("임시·캐시 폴더 %d곳, 합계 %s. 비울 곳을 체크하고 [선택 폴더 비우기]를 눌러 주세요."
+                        % (len(targets), human_bytes(total)))
+
+    def _render_temp(self, targets):
+        tk = self.tk
+        for row in self.temp_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.temp_rows = []
+        total = temp_targets_total(targets)
+        old_total = int(sum(int(t.get("old_bytes") or 0) for t in targets or []))
+        try:
+            self.lbl_temp_total.configure(
+                text="임시·캐시 폴더 %d곳 · 합계 %s (그중 1시간 넘은 것 %s)"
+                     % (len(targets), human_bytes(total), human_bytes(old_total)),
+                fg=INK)
+        except Exception:
+            pass
+        for target in targets:
+            frame = tk.Frame(self.temp_frame, bg=CARD)
+            frame.pack(fill="x", pady=2)
+            cleanable = bool(target.get("cleanable"))
+            var = tk.IntVar(value=1 if cleanable else 0)
+            check = tk.Checkbutton(frame, variable=var, bg=CARD, activebackground=CARD,
+                                   state=("normal" if cleanable else "disabled"),
+                                   command=self._update_temp_summary)
+            check.pack(side="left", anchor="n", pady=(2, 0))
+            body = tk.Frame(frame, bg=CARD)
+            body.pack(side="left", fill="x", expand=True)
+            head = tk.Frame(body, bg=CARD)
+            head.pack(fill="x")
+            tk.Label(head, text="%s  %s" % (target.get("size_human") or "0 B",
+                                            target.get("label") or ""),
+                     bg=CARD, fg=(OK if cleanable else MUTED),
+                     font=(self.family, 9, "bold")).pack(side="left")
+            tk.Label(head, text="  파일 %d개 · 오래된 것 %d개"
+                     % (int(target.get("files") or 0), int(target.get("old_files") or 0)),
+                     bg=CARD, fg=MUTED, font=(self.family, 9)).pack(side="left")
+            tk.Label(body, text=target.get("path") or "", bg=CARD, fg=INK, anchor="w",
+                     justify="left", wraplength=820,
+                     font=("Consolas" if IS_WINDOWS else "Courier", 9)).pack(fill="x")
+            note = target.get("note") or ""
+            if note:
+                tk.Label(body, text=note, bg=CARD, fg=MUTED, anchor="w", justify="left",
+                         wraplength=820, font=(self.family, 9)).pack(fill="x")
+            self.temp_rows.append({"frame": frame, "var": var, "item": target, "check": check})
+        self._update_temp_summary()
+
+    def _selected_temp(self):
+        out = []
+        for row in self.temp_rows:
+            try:
+                if int(row["var"].get()) == 1 and row["item"].get("cleanable"):
+                    out.append(row["item"])
+            except Exception:
+                continue
+        return out
+
+    def _purge_mode(self):
+        try:
+            return "purge" if int(self.var_purge.get()) == 1 else "recycle"
+        except Exception:
+            return "recycle"
+
+    def _update_temp_summary(self):
+        try:
+            picked = self._selected_temp()
+            if not picked:
+                self.set_status("비울 폴더를 먼저 체크해 주세요.")
+                return
+            total = sum(int(t.get("old_bytes") or 0) for t in picked)
+            mode = "바로 지우기" if self._purge_mode() == "purge" else "휴지통으로"
+            self.set_status("%d곳 · %s 를 %s 정리합니다." % (len(picked), human_bytes(total), mode))
+        except Exception:
+            pass
+
+    def on_clean_temp(self):
+        if self.busy:
+            return
+        picked = self._selected_temp()
+        if not picked:
+            self.messagebox.showinfo("선택 없음", "비울 폴더를 먼저 체크해 주세요.")
+            return
+        mode = self._purge_mode()
+        total = sum(int(t.get("old_bytes") or 0) for t in picked)
+        lines = "\n".join("· %s (%s)" % (t.get("label"), t.get("old_human") or "0 B")
+                          for t in picked[:8])
+        if len(picked) > 8:
+            lines += "\n· 그 밖에 %d곳" % (len(picked) - 8)
+        how = ("휴지통에 넣지 않고 바로 지웁니다(되살릴 수 없음)"
+               if mode == "purge" else "휴지통으로 옮깁니다(되살릴 수 있음)")
+        if not self.messagebox.askyesno(
+                "임시 파일을 정리할까요?",
+                "%d곳, 약 %s 를 %s.\n\n%s\n\n"
+                "· 사용 중인 파일은 건너뛰므로 오류가 나지 않습니다.\n"
+                "· 폴더 자체는 지우지 않습니다.\n\n진행할까요?"
+                % (len(picked), human_bytes(total), how, lines)):
+            return
+        paths = [t.get("path") for t in picked]
+        self.set_busy(True, "임시 파일을 정리하는 중입니다…")
+        threading.Thread(target=self._clean_worker, args=(paths, mode, total), daemon=True).start()
+
+    def _clean_worker(self, paths, mode, before_total):
+        try:
+            summary = clean_temp_targets(paths, mode=mode)
+            targets = scan_temp_targets()
+        except Exception as exc:
+            log_line("임시 파일 정리 실패: %s" % exc)
+            self._ui(self.set_busy, False)
+            self._ui(self.set_status, "임시 파일 정리에 실패했습니다: %s" % exc, WARN)
+            return
+        self._ui(self._clean_done, summary, targets, before_total)
+
+    def _clean_done(self, summary, targets, before_total):
+        self.temp_targets = targets
+        self._render_temp(targets)
+        self.set_busy(False)
+        freed = int(summary.get("freed_bytes") or 0)
+        deleted = int(summary.get("deleted_count") or 0)
+        failed = int(summary.get("failed_count") or 0)
+        self.set_status("임시 파일 %d개(%s)를 정리했습니다. 사용 중이라 건너뛴 것 %d개. "
+                        "지금 남은 임시·캐시 용량 %s."
+                        % (deleted, human_bytes(freed), failed,
+                           human_bytes(temp_targets_total(targets))),
+                        OK if not failed else WARN)
+
+    # -- ② 응급 복구 ------------------------------------------------------
+    def on_flush_dns(self):
+        if not self.messagebox.askyesno("인터넷 DNS 초기화",
+                                        "인터넷 주소(DNS) 캐시를 비웁니다(ipconfig /flushdns).\n"
+                                        "인터넷이 안 열리거나 특정 사이트만 안 열릴 때 효과가 있습니다.\n\n"
+                                        "진행할까요?"):
+            return
+        self.set_busy(True, "DNS 캐시를 비우는 중입니다…")
+        def worker():
+            one = flush_dns()
+            self._ui(self._repair_done, one, "")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_restart_explorer(self):
+        if not self.messagebox.askyesno("탐색기 다시 시작",
+                                        "탐색기(작업 표시줄·바탕 화면)를 껐다 켭니다.\n"
+                                        "화면이 한 번 깜빡이고, 열어 둔 폴더 창은 닫힙니다.\n"
+                                        "저장하지 않은 문서 작업이 있으면 먼저 저장해 주세요.\n\n"
+                                        "진행할까요?"):
+            return
+        self.set_busy(True, "탐색기를 다시 시작하는 중입니다…")
+        def worker():
+            one = restart_explorer()
+            self._ui(self._repair_done, one, "")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_sfc(self):
+        if not self.messagebox.askyesno("시스템 파일 검사",
+                                        "Windows 시스템 파일 검사(sfc /scannow)를 새 창에서 시작합니다.\n"
+                                        "· 관리자 권한 확인 창이 뜨면 [예]를 눌러 주세요.\n"
+                                        "· 10~30분 걸리고, 그 창을 닫으면 검사가 멈춥니다.\n\n"
+                                        "진행할까요?"):
+            return
+        self.set_busy(True, "시스템 파일 검사 창을 여는 중입니다…")
+        def worker():
+            one = open_sfc_console()
+            self._ui(self._repair_done, one, "sfc")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _repair_done(self, one, kind=""):
+        self.set_busy(False)
+        ok = bool(one.get("ok"))
+        message = one.get("message") or ""
+        output = one.get("output") or ""
+        self.set_status(message + (("\n" + output[-300:]) if output else ""), OK if ok else WARN)
+        try:
+            self.lbl_repair.configure(text=message, fg=(OK if ok else WARN))
+        except Exception:
+            pass
+        if not ok:
+            self.messagebox.showwarning("응급 복구", message or "실행하지 못했습니다.")
+
+    # -- ③ 시작 프로그램 ---------------------------------------------------
+    def on_refresh_startup(self, quiet=False):
+        if self.busy:
+            return
+        if not quiet:
+            self.set_status("시작 프로그램 목록을 읽는 중입니다…")
+        threading.Thread(target=self._startup_worker, daemon=True).start()
+
+    def _startup_worker(self):
+        try:
+            data = get_startup_items()
+        except Exception as exc:
+            log_line("시작 프로그램 읽기 실패: %s" % exc)
+            data = {"status": "error", "run_registry": [], "startup_folder": [],
+                    "disabled": [], "errors": [str(exc)]}
+        self._ui(self._render_startup, data)
+
+    def _render_startup(self, data):
+        tk = self.tk
+        for row in self.startup_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.startup_rows = []
+        self.loaded["startup"] = True
+        items = all_startup_items(data)
+        counts = data.get("counts") or {}
+        status = data.get("status")
+        try:
+            if status == "unsupported":
+                self.lbl_startup_meta.configure(text="Windows 전용 기능입니다.")
+            else:
+                on_count = len([i for i in items if i.get("enabled")])
+                off_count = len([i for i in items if not i.get("enabled")])
+                self.lbl_startup_meta.configure(
+                    text="켜짐 %d개 · 꺼짐 %d개 · 끌 수 없는 항목 %d개"
+                         % (on_count, off_count,
+                            len([i for i in items if not i.get("toggle_allowed")])))
+        except Exception:
+            pass
+        if not items:
+            label = tk.Label(self.startup_frame,
+                             text=("Windows 전용 기능입니다." if status == "unsupported"
+                                   else "시작 프로그램이 없습니다."),
+                             bg=CARD, fg=MUTED, anchor="w")
+            label.pack(fill="x", pady=6)
+            self.startup_rows.append({"frame": label, "item": None})
+            return
+        for item in items:
+            frame = tk.Frame(self.startup_frame, bg=CARD)
+            frame.pack(fill="x", pady=2)
+            body = tk.Frame(frame, bg=CARD)
+            body.pack(side="left", fill="x", expand=True)
+            head = tk.Frame(body, bg=CARD)
+            head.pack(fill="x")
+            enabled = bool(item.get("enabled"))
+            tk.Label(head, text="[%s]" % ("켜짐" if enabled else "꺼짐"), bg=CARD,
+                     fg=(OK if enabled else "#8a5a00"),
+                     font=(self.family, 9, "bold")).pack(side="left")
+            tk.Label(head, text="  " + str(item.get("name") or ""), bg=CARD, fg=INK,
+                     font=(self.family, 9, "bold")).pack(side="left")
+            tk.Label(head, text="  · " + str(item.get("location_label") or ""), bg=CARD,
+                     fg=MUTED, font=(self.family, 9)).pack(side="left")
+            detail = item.get("command") or item.get("path") or ""
+            tk.Label(body, text=str(detail)[:160], bg=CARD, fg=MUTED, anchor="w",
+                     justify="left", wraplength=760,
+                     font=(self.family, 9)).pack(fill="x")
+            if item.get("block_reason"):
+                tk.Label(body, text=item.get("block_reason"), bg=CARD, fg=MUTED, anchor="w",
+                         justify="left", wraplength=760,
+                         font=(self.family, 9)).pack(fill="x")
+            allowed = bool(item.get("toggle_allowed"))
+            button = tk.Button(frame, text=("끄기" if enabled else "다시 켜기"),
+                               command=lambda it=item: self.on_toggle_startup(it),
+                               bg=("#eceff3" if enabled else "#e6f2e6"), fg=INK, relief="flat",
+                               bd=0, padx=10, pady=3, state=("normal" if allowed else "disabled"))
+            button.pack(side="right", padx=(8, 0))
+            self.startup_rows.append({"frame": frame, "item": item, "button": button})
+
+    def on_toggle_startup(self, item):
+        if not item or self.busy:
+            return
+        name = item.get("name") or ""
+        if item.get("enabled"):
+            if not self.messagebox.askyesno(
+                    "시작 프로그램 끄기",
+                    "'%s' 를 컴퓨터를 켤 때 자동으로 실행되지 않게 끕니다.\n"
+                    "· 지금 실행 중인 것은 꺼지지 않습니다.\n"
+                    "· [다시 켜기]로 언제든 되돌릴 수 있습니다.\n\n진행할까요?" % name):
+                return
+            mode = "disable"
+        else:
+            if not self.messagebox.askyesno(
+                    "시작 프로그램 다시 켜기",
+                    "'%s' 를 다시 자동 실행되게 켭니다.\n\n진행할까요?" % name):
+                return
+            mode = "enable"
+        self.set_busy(True, "시작 프로그램을 %s는 중입니다…" % ("끄" if mode == "disable" else "켜"))
+        threading.Thread(target=self._toggle_worker, args=(item, mode), daemon=True).start()
+
+    def _toggle_worker(self, item, mode):
+        try:
+            one = disable_startup_item(item) if mode == "disable" else enable_startup_item(item)
+        except Exception as exc:
+            log_line("시작 프로그램 변경 실패: %s" % exc)
+            one = {"status": "failed", "message": str(exc)}
+        self._ui(self._toggle_done, one, mode)
+
+    def _toggle_done(self, one, mode):
+        self.set_busy(False)
+        status = one.get("status")
+        message = one.get("message") or ""
+        color = OK if status == "done" else (WARN if status == "failed" else MUTED)
+        self.set_status(message, color)
+        if status != "done":
+            self.messagebox.showwarning("시작 프로그램", message or "바꾸지 못했습니다.")
+        threading.Thread(target=self._startup_worker, daemon=True).start()
+
+    # -- ③ 프로세스 -------------------------------------------------------
+    def on_refresh_processes(self, quiet=False):
+        if self.busy or self.proc_busy:
+            return
+        self.proc_busy = True
+        if not quiet:
+            self.set_status("실행 중인 프로그램 목록을 가져오는 중입니다…")
+        threading.Thread(target=self._proc_worker, args=(quiet,), daemon=True).start()
+
+    def _proc_worker(self, quiet=False):
+        try:
+            data = get_processes()
+        except Exception as exc:
+            log_line("프로세스 목록 실패: %s" % exc)
+            data = {"status": "error", "error": str(exc), "top_memory": [], "top_cpu": []}
+        self.proc_busy = False
+        self._ui(self._render_processes, data, quiet)
+
+    def _render_processes(self, data, quiet=False):
+        tk = self.tk
+        checked = set()
+        for row in self.proc_rows:
+            try:
+                if int(row["var"].get()) == 1:
+                    checked.add((int(row["item"].get("pid") or 0),
+                                 process_base_name(row["item"].get("name"))))
+            except Exception:
+                continue
+        for row in self.proc_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.proc_rows = []
+        if data.get("status") != "ok":
+            note = data.get("error") or data.get("note") or "목록을 가져오지 못했습니다."
+            if data.get("status") == "unsupported":
+                note = "Windows 전용 기능입니다."
+            label = tk.Label(self.proc_frame, text=note, bg=CARD, fg=MUTED, anchor="w",
+                             justify="left", wraplength=900)
+            label.pack(fill="x", pady=6)
+            self.proc_rows.append({"frame": label, "var": None, "item": None})
+            try:
+                self.lbl_proc_meta.configure(text=note)
+            except Exception:
+                pass
+            return
+        rows = merge_process_rows(data)
+        try:
+            self.lbl_proc_meta.configure(
+                text="전체 %s개 중 메모리·CPU 많이 쓰는 %d개 · 8초마다 자동으로 새로 읽습니다"
+                     % (data.get("process_count") or "?", len(rows)))
+        except Exception:
+            pass
+        for row in rows:
+            frame = tk.Frame(self.proc_frame, bg=CARD)
+            frame.pack(fill="x", pady=1)
+            key = (int(row["pid"]), process_base_name(row["name"]))
+            protected, reason = is_protected_process(row["name"], row["pid"])
+            var = tk.IntVar(value=1 if (key in checked and not protected) else 0)
+            check = tk.Checkbutton(frame, variable=var, bg=CARD, activebackground=CARD,
+                                   state=("disabled" if protected else "normal"))
+            check.pack(side="left")
+            text = process_row_text(row)
+            tk.Label(frame, text=text, bg=CARD, fg=(MUTED if protected else INK), anchor="w",
+                     justify="left", wraplength=860,
+                     font=(self.family, 9)).pack(side="left", fill="x", expand=True)
+            if protected:
+                tk.Label(frame, text="핵심", bg=CARD, fg=WARN,
+                         font=(self.family, 8)).pack(side="right")
+            self.proc_rows.append({"frame": frame, "var": var, "item": row, "check": check})
+        if not quiet:
+            self.set_status("프로세스 %d개를 읽었습니다. 끝낼 것을 체크하고 [선택 프로세스 끝내기]를 누르세요."
+                            % len(rows))
+
+    def _selected_processes(self):
+        out = []
+        for row in self.proc_rows:
+            try:
+                if int(row["var"].get()) == 1 and row["item"]:
+                    out.append(row["item"])
+            except Exception:
+                continue
+        return out
+
+    def on_kill_process(self):
+        if self.busy:
+            return
+        picked = self._selected_processes()
+        if not picked:
+            self.messagebox.showinfo("선택 없음", "끝낼 프로그램을 먼저 체크해 주세요.")
+            return
+        lines = "\n".join("· %s (PID %s, 메모리 %.0f MB)"
+                          % (p.get("name"), p.get("pid"), float(p.get("mem_mb") or 0))
+                          for p in picked[:8])
+        if not self.messagebox.askyesno(
+                "프로세스를 끝낼까요?",
+                "다음 프로그램을 끝냅니다.\n\n%s\n\n"
+                "· 저장하지 않은 작업은 사라질 수 있습니다.\n"
+                "· Windows 핵심 프로세스(탐색기·svchost 등)는 절대 끝내지 않습니다.\n\n"
+                "진행할까요?" % lines):
+            return
+        self.set_busy(True, "프로세스를 끝내는 중입니다…")
+        threading.Thread(target=self._kill_worker, args=(picked,), daemon=True).start()
+
+    def _kill_worker(self, picked):
+        results = []
+        for row in picked:
+            try:
+                one = kill_process(row.get("pid"), row.get("name"))
+            except Exception as exc:
+                one = {"status": "failed", "message": str(exc), "pid": row.get("pid"),
+                       "name": row.get("name")}
+            results.append(one)
+        self._ui(self._kill_done, results)
+
+    def _kill_done(self, results):
+        self.set_busy(False)
+        done = [r for r in results if r.get("status") == "done"]
+        failed = [r for r in results if r.get("status") == "failed"]
+        skipped = [r for r in results if r.get("status") == "skipped"]
+        self.set_status("프로세스 %d개를 끝냈습니다. 실패 %d개, 건너뜀 %d개."
+                        % (len(done), len(failed), len(skipped)),
+                        OK if not failed else WARN)
+        if skipped:
+            self.set_status("%d개는 핵심 프로세스라 건너뛰었습니다." % len(skipped), MUTED)
+        if failed:
+            self.messagebox.showwarning(
+                "끝내지 못한 프로세스",
+                "\n".join("%s — %s" % (r.get("name"), r.get("message")) for r in failed[:6]))
+        self.on_refresh_processes(quiet=True)
+
+    def _auto_proc_tick(self):
+        try:
+            if not self.busy and not self.proc_busy and int(self.var_auto.get()) == 1:
+                try:
+                    index = int(self.notebook.index("current"))
+                except Exception:
+                    index = -1
+                if index == 2:
+                    self.on_refresh_processes(quiet=True)
+        except Exception:
+            pass
+        try:
+            self.root.after(8000, self._auto_proc_tick)
+        except Exception:
+            pass
+
+    # -- ③ 설치된 프로그램 -------------------------------------------------
+    def on_load_apps(self, quiet=False):
+        if not quiet:
+            self.set_status("설치된 프로그램 목록을 읽는 중입니다…")
+        threading.Thread(target=self._apps_worker, daemon=True).start()
+
+    def _apps_worker(self):
+        try:
+            data = list_installed_programs()
+        except Exception as exc:
+            log_line("설치 프로그램 목록 실패: %s" % exc)
+            data = {"status": "error", "items": [], "count": 0, "errors": [str(exc)]}
+        self._ui(self._render_apps, data)
+
+    def on_sort_apps(self, key):
+        self.app_sort = key if key in ("size", "name", "date") else "size"
+        self._render_apps({"status": "ok", "items": self.apps, "count": len(self.apps),
+                           "truncated": False, "errors": []})
+
+    def _render_apps(self, data):
+        tk = self.tk
+        for row in self.app_rows:
+            try:
+                row["frame"].destroy()
+            except Exception:
+                pass
+        self.app_rows = []
+        self.loaded["apps"] = True
+        if data.get("status") == "unsupported":
+            label = tk.Label(self.apps_frame, text="Windows 전용 기능입니다.", bg=CARD,
+                             fg=MUTED, anchor="w")
+            label.pack(fill="x", pady=6)
+            self.app_rows.append({"frame": label, "item": None})
+            try:
+                self.lbl_apps_meta.configure(text="Windows 전용 기능입니다.")
+            except Exception:
+                pass
+            return
+        items = list(data.get("items") or [])
+        self.apps = items
+        if self.app_sort == "name":
+            items.sort(key=lambda x: str(x.get("name") or "").lower())
+        elif self.app_sort == "date":
+            items.sort(key=lambda x: str(x.get("install_date") or ""), reverse=True)
+        else:
+            items.sort(key=lambda x: -int(x.get("size_bytes") or 0))
+        order = {"size": "용량순", "name": "이름순", "date": "설치일순"}.get(self.app_sort, "")
+        try:
+            self.lbl_apps_meta.configure(
+                text="%d개 (표시 %d개) · %s · 제거는 제조사 제거 창에서 직접 진행합니다"
+                     % (int(data.get("count") or len(items)), len(items), order))
+        except Exception:
+            pass
+        if not items:
+            label = tk.Label(self.apps_frame, text="프로그램을 찾지 못했습니다.", bg=CARD,
+                             fg=MUTED, anchor="w")
+            label.pack(fill="x", pady=6)
+            self.app_rows.append({"frame": label, "item": None})
+            return
+        for item in items[:150]:
+            frame = tk.Frame(self.apps_frame, bg=CARD)
+            frame.pack(fill="x", pady=1)
+            body = tk.Frame(frame, bg=CARD)
+            body.pack(side="left", fill="x", expand=True)
+            head = tk.Frame(body, bg=CARD)
+            head.pack(fill="x")
+            tk.Label(head, text=str(item.get("name") or ""), bg=CARD, fg=INK,
+                     font=(self.family, 9, "bold")).pack(side="left")
+            extra = []
+            if item.get("version"):
+                extra.append(str(item.get("version")))
+            extra.append(item.get("size_human") or "-")
+            if item.get("install_date"):
+                extra.append("설치 " + str(item.get("install_date")))
+            tk.Label(head, text="  " + " · ".join(extra), bg=CARD, fg=MUTED,
+                     font=(self.family, 9)).pack(side="left")
+            if item.get("block_reason"):
+                tk.Label(body, text=item.get("block_reason"), bg=CARD, fg=MUTED, anchor="w",
+                         justify="left", wraplength=760,
+                         font=(self.family, 9)).pack(fill="x")
+            button = tk.Button(frame, text="제거", command=lambda it=item: self.on_uninstall_app(it),
+                               bg="#eceff3", fg=INK, relief="flat", bd=0, padx=10, pady=3,
+                               state=("normal" if item.get("uninstall_allowed") else "disabled"))
+            button.pack(side="right", padx=(8, 0))
+            self.app_rows.append({"frame": frame, "item": item, "button": button})
+
+    def on_uninstall_app(self, item):
+        if not item:
+            return
+        if not self.messagebox.askyesno(
+                "제거 창을 열까요?",
+                "'%s' 의 제거 프로그램을 엽니다.\n"
+                "· 이 프로그램은 제거 창만 열어 드리고, 실제 제거는 그 창에서 진행됩니다.\n"
+                "· 제거를 취소하면 아무 일도 일어나지 않습니다.\n\n진행할까요?"
+                % (item.get("name") or "")):
+            return
+        self.set_status("제거 창을 여는 중입니다…")
+        threading.Thread(target=self._uninstall_worker, args=(item,), daemon=True).start()
+
+    def _uninstall_worker(self, item):
+        try:
+            one = launch_uninstall(item)
+        except Exception as exc:
+            one = {"status": "failed", "message": str(exc)}
+        self._ui(self._uninstall_done, one)
+
+    def _uninstall_done(self, one):
+        ok = one.get("status") == "done"
+        message = one.get("message") or ""
+        self.set_status(message, OK if ok else WARN)
+        if not ok:
+            self.messagebox.showwarning("제거", message or "제거 창을 열지 못했습니다.")
+
+    def on_open_apps_features(self):
+        ok, why = open_apps_features()
+        if ok:
+            self.set_status("Windows '앱 및 기능' 창을 열었습니다.")
+        else:
+            self.set_status(why or "앱 및 기능 창을 열지 못했습니다.", WARN)
+
     # -- 주기 확인 -------------------------------------------------------
     def _poll_command(self):
         try:
@@ -2678,7 +5888,7 @@ class PCManagerApp(object):
                 mtime = os.path.getmtime(self.command_path)
                 if mtime > (self.command_mtime or 0) + 0.5:
                     self.on_refresh_command(quiet=True)
-                    self.set_status("비서가 새 정리 지시를 올렸습니다. 목록을 확인해 주세요.", ACCENT)
+                    self.set_status("비서가 새 처방을 올렸습니다. 목록을 확인해 주세요.", ACCENT)
         except Exception:
             pass
         try:
@@ -2743,6 +5953,14 @@ def main(argv=None):
     parser.add_argument("--no-update", action="store_true", help="시작할 때 자동 업데이트를 하지 않습니다.")
     parser.add_argument("--no-hide-console", action="store_true", help="검은 콘솔 창을 숨기지 않습니다.")
     parser.add_argument("--dry-run-delete", default="", help="지시 파일로 삭제를 시험 실행합니다(실제 삭제 없음).")
+    parser.add_argument("--dry-run-prescription", default="",
+                        help="지시 파일(items+actions)을 통째로 시험 실행합니다(실제 변경 없음).")
+    parser.add_argument("--check-health", action="store_true",
+                        help="디스크·오류 기록만 빠르게 보고 경고를 출력합니다.")
+    parser.add_argument("--list-temp", action="store_true",
+                        help="임시·캐시 폴더와 용량을 출력합니다(아무것도 지우지 않음).")
+    parser.add_argument("--list-startup", action="store_true", help="시작 프로그램 목록을 출력합니다.")
+    parser.add_argument("--list-apps", action="store_true", help="설치된 프로그램 목록을 출력합니다.")
     args = parser.parse_args(argv)
 
     if args.version:
@@ -2775,6 +5993,42 @@ def main(argv=None):
         result = execute_deletions(command.get("items") or [], share,
                                    os.path.dirname(os.path.abspath(__file__)), dry_run=True)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.dry_run_prescription:
+        share = args.share or find_share_dir()
+        folder = channel_dir(share, create=False) if share else None
+        path = args.dry_run_prescription
+        if path and os.path.isdir(path) and folder:
+            path = os.path.join(folder, COMMAND_FILE)
+        raw = load_json(path, None) if path and os.path.exists(path) else None
+        if raw is None:
+            print("지시 파일을 읽을 수 없습니다: %s" % (path or "(경로 없음)"))
+            return 2
+        command = normalize_command(raw, share_dir=share,
+                                   program_dir=os.path.dirname(os.path.abspath(__file__)))
+        result = run_prescription(command.get("items") or [], command.get("actions") or [],
+                                 share, os.path.dirname(os.path.abspath(__file__)),
+                                 dry_run=True)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.check_health:
+        health = quick_health()
+        print(json.dumps(health, ensure_ascii=False, indent=2))
+        print("")
+        print(alert_banner_text(health) or "경고 없음")
+        return 0
+    if args.list_temp:
+        targets = scan_temp_targets()
+        print(json.dumps(targets, ensure_ascii=False, indent=2))
+        print("합계: %s" % human_bytes(temp_targets_total(targets)))
+        return 0
+    if args.list_startup:
+        data = get_startup_items()
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    if args.list_apps:
+        data = list_installed_programs()
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
 
     log_line("%s v%s 시작" % (PROGRAM_NAME, PROGRAM_VERSION))
