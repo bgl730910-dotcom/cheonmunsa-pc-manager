@@ -4485,9 +4485,20 @@ class PCManagerApp(object):
     def _build_apps_tab(self):
         tk = self.tk
         parent = self.tab_apps
+        self.apps_notebook = self.ttk.Notebook(parent)
+        self.apps_notebook.pack(fill="both", expand=True, padx=16, pady=(8, 10))
+        sub_start = tk.Frame(self.apps_notebook, bg=BG)
+        sub_proc = tk.Frame(self.apps_notebook, bg=BG)
+        sub_apps = tk.Frame(self.apps_notebook, bg=BG)
+        try:
+            self.apps_notebook.add(sub_start, text="시작 프로그램")
+            self.apps_notebook.add(sub_proc, text="프로세스")
+            self.apps_notebook.add(sub_apps, text="설치된 프로그램")
+        except Exception:
+            pass
 
-        start_card, start_in = self._card(parent)
-        start_card.pack(fill="both", expand=True, padx=16, pady=(8, 6))
+        start_card, start_in = self._card(sub_start)
+        start_card.pack(fill="both", expand=True, padx=6, pady=6)
         row = tk.Frame(start_in, bg=CARD)
         row.pack(fill="x")
         tk.Label(row, text="시작 프로그램", bg=CARD, fg=INK,
@@ -4498,10 +4509,10 @@ class PCManagerApp(object):
         self.btn_startup_refresh.pack(side="right")
         self.lbl_startup_meta = tk.Label(row, text="", bg=CARD, fg=MUTED)
         self.lbl_startup_meta.pack(side="right", padx=(0, 10))
-        self.startup_canvas, self.startup_frame = self._scroll_area(start_in, height=140)
+        self.startup_canvas, self.startup_frame = self._scroll_area(start_in, height=300)
 
-        proc_card, proc_in = self._card(parent)
-        proc_card.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        proc_card, proc_in = self._card(sub_proc)
+        proc_card.pack(fill="both", expand=True, padx=6, pady=6)
         row2 = tk.Frame(proc_in, bg=CARD)
         row2.pack(fill="x")
         tk.Label(row2, text="프로세스 (메모리·CPU 많이 쓰는 것)", bg=CARD, fg=INK,
@@ -4519,10 +4530,10 @@ class PCManagerApp(object):
                        activebackground=CARD, font=(self.family, 9)).pack(side="right", padx=(0, 10))
         self.lbl_proc_meta = self._label(proc_in, "", size=9, color=MUTED, wrap=1000)
         self.lbl_proc_meta.pack(fill="x", pady=(4, 0))
-        self.proc_canvas, self.proc_frame = self._scroll_area(proc_in, height=140)
+        self.proc_canvas, self.proc_frame = self._scroll_area(proc_in, height=300)
 
-        app_card, app_in = self._card(parent)
-        app_card.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        app_card, app_in = self._card(sub_apps)
+        app_card.pack(fill="both", expand=True, padx=6, pady=6)
         row3 = tk.Frame(app_in, bg=CARD)
         row3.pack(fill="x")
         tk.Label(row3, text="설치된 프로그램", bg=CARD, fg=INK,
@@ -4549,7 +4560,7 @@ class PCManagerApp(object):
         self.btn_sort_name.pack(side="right", padx=(0, 6))
         self.lbl_apps_meta = self._label(app_in, "", size=9, color=MUTED, wrap=1000)
         self.lbl_apps_meta.pack(fill="x", pady=(4, 0))
-        self.apps_canvas, self.apps_frame = self._scroll_area(app_in, height=150)
+        self.apps_canvas, self.apps_frame = self._scroll_area(app_in, height=320)
 
     # -- 스크롤 도우미 ----------------------------------------------------
     def _sync_scroll(self, canvas):
@@ -5745,15 +5756,22 @@ class PCManagerApp(object):
                 "\n".join("%s — %s" % (r.get("name"), r.get("message")) for r in failed[:6]))
         self.on_refresh_processes(quiet=True)
 
+    def _process_tab_active(self):
+        """③ 탭의 '프로세스' 칸이 보고 있을 때만 자동 새로고침한다."""
+        try:
+            if int(self.notebook.index("current")) != 2:
+                return False
+            if int(self.apps_notebook.index("current")) != 1:
+                return False
+            return True
+        except Exception:
+            return False
+
     def _auto_proc_tick(self):
         try:
-            if not self.busy and not self.proc_busy and int(self.var_auto.get()) == 1:
-                try:
-                    index = int(self.notebook.index("current"))
-                except Exception:
-                    index = -1
-                if index == 2:
-                    self.on_refresh_processes(quiet=True)
+            if (not self.busy and not self.proc_busy and int(self.var_auto.get()) == 1
+                    and self._process_tab_active()):
+                self.on_refresh_processes(quiet=True)
         except Exception:
             pass
         try:
