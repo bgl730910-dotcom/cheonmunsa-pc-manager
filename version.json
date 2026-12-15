@@ -1,0 +1,10 @@
+{
+  "name": "천문사 PC 관리",
+  "version": "1.0.0",
+  "released_at": "2026-12-15",
+  "min_python": "3.8",
+  "entry": "pc_manager.py",
+  "program_id": "cheonmunsa.pc_manager",
+  "download_url": "https://raw.githubusercontent.com/bgl730910-dotcom/cheonmunsa-pc-manager/main/pc_manager.py",
+  "notes": "첫 배포 — 진단 보고서 보내기, 비서 지시 목록, 확인 후 휴지통 이동, 자동 업데이트"
+}
