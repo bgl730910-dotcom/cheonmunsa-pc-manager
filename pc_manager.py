@@ -32,6 +32,11 @@
   진단 보고서에 dev_ai_leftovers · duplicate_and_installers · memory 가 추가되고, 처방전에
   clean_dev_cache · clean_duplicates · ram_boost 가 늘었다(기존 필드·형식 그대로).
 
+  [v1.0.4에서 고친 것] ① 탭 '3. 확인 후 실행' 카드([선택한 처방 실행] 버튼)가 화면에서 사라지던 문제.
+  화면 배율(DPI)이 큰 노트북에서는 위쪽 목록 카드가 남은 높이를 다 가져가, 마지막에 붙인 이 카드가
+  0px 로 잘렸다. 이제 바닥에 붙을 카드(3번 카드·② 탭의 응급 복구 카드·각 칸의 체크박스와 안내 줄·
+  창 맨 아래 상태 줄)를 남는 높이를 가져가는 칸보다 '먼저' 붙여, 창이 작아도 절대 사라지지 않는다.
+
 외부 라이브러리 없음(Python 3.8+ 표준 라이브러리만 사용). Windows 10/11 기준.
 """
 
@@ -61,7 +66,7 @@ import urllib.request
 # ---------------------------------------------------------------------------
 
 PROGRAM_NAME = "천문사 PC 관리"
-PROGRAM_VERSION = "1.0.3"
+PROGRAM_VERSION = "1.0.4"
 PROGRAM_ID = "cheonmunsa.pc_manager"
 SCHEMA_VERSION = 1
 
@@ -5784,6 +5789,12 @@ class PCManagerApp(object):
     def _build(self):
         self._build_header()
         self._build_share_bar()
+        # v1.0.4 — 상태 줄을 창 바닥에 먼저 붙인다.
+        #   노트북(탭)을 expand=True 로 먼저 붙이면, 창이 좁거나 DPI 배율이 클 때
+        #   뒤에 붙인 상태 줄이 0px 로 밀려 사라진다. 바닥 위젯을 먼저 잡아 둔다.
+        self.lbl_status = self._label(self.root, "준비되었습니다.", size=10, color=MUTED,
+                                      bg=BG, wrap=1040)
+        self.lbl_status.pack(side="bottom", fill="x", padx=18, pady=(0, 8))
         self.notebook = self.ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=16, pady=(4, 6))
         self.tab_diag = self.tk.Frame(self.notebook, bg=BG)
@@ -5799,9 +5810,6 @@ class PCManagerApp(object):
         self._build_diag_tab()
         self._build_clean_tab()
         self._build_apps_tab()
-        self.lbl_status = self._label(self.root, "준비되었습니다.", size=10, color=MUTED,
-                                      bg=BG, wrap=1040)
-        self.lbl_status.pack(fill="x", padx=18, pady=(0, 8))
 
     def _build_header(self):
         tk = self.tk
@@ -5870,29 +5878,13 @@ class PCManagerApp(object):
             size=10, color=MUTED, wrap=980)
         self.lbl_scan.pack(fill="x")
 
-        cmd_card, cmd_in = self._card(parent)
-        cmd_card.pack(fill="both", expand=True, padx=16, pady=(0, 6))
-        row2 = tk.Frame(cmd_in, bg=CARD)
-        row2.pack(fill="x")
-        tk.Label(row2, text="2. 비서가 보낸 처방", bg=CARD, fg=INK,
-                 font=(self.family, 11, "bold")).pack(side="left")
-        self.btn_refresh_cmd = tk.Button(row2, text="지시 새로고침", command=self.on_refresh_command,
-                                         bg="#eceff3", fg=INK, relief="flat", bd=0,
-                                         padx=12, pady=5)
-        self.btn_refresh_cmd.pack(side="right")
-        self.lbl_cmd_meta = tk.Label(row2, text="", bg=CARD, fg=MUTED)
-        self.lbl_cmd_meta.pack(side="right", padx=(0, 10))
-
-        self.txt_summary = tk.Text(cmd_in, height=4, wrap="word", bd=0, relief="flat",
-                                   bg="#fbfcfd", fg=INK, padx=8, pady=6,
-                                   font=(self.family, 10))
-        self.txt_summary.pack(fill="x", pady=(8, 8))
-        self.txt_summary.configure(state="disabled")
-
-        self.canvas, self.items_frame = self._scroll_area(cmd_in)
-
+        # v1.0.4 — 3번 카드(실행 버튼)를 창 바닥에 '먼저' 붙인다.
+        #   예전에는 목록 카드(cmd_card)를 fill="both", expand=True 로 먼저 붙여서,
+        #   남은 높이를 목록 카드가 다 가져가고 마지막에 붙인 이 카드가 화면 밖으로
+        #   밀려 0px 로 잘렸다(DPI 배율이 큰 노트북에서 [선택한 처방 실행] 버튼이 사라짐).
+        #   바닥 위젯을 먼저 잡아 두면 창이 아무리 작아도 이 카드는 남는다.
         act_card, act_in = self._card(parent)
-        act_card.pack(fill="x", padx=16, pady=(0, 10))
+        act_card.pack(side="bottom", fill="x", padx=16, pady=(0, 10))
         row3 = tk.Frame(act_in, bg=CARD)
         row3.pack(fill="x")
         tk.Label(row3, text="3. 확인 후 실행", bg=CARD, fg=INK,
@@ -5911,6 +5903,27 @@ class PCManagerApp(object):
         self.lbl_selection = self._label(act_in, "선택된 항목이 없습니다.", size=10,
                                          color=MUTED, wrap=1000)
         self.lbl_selection.pack(fill="x", pady=(8, 0))
+
+        cmd_card, cmd_in = self._card(parent)
+        cmd_card.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        row2 = tk.Frame(cmd_in, bg=CARD)
+        row2.pack(fill="x")
+        tk.Label(row2, text="2. 비서가 보낸 처방", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_refresh_cmd = tk.Button(row2, text="지시 새로고침", command=self.on_refresh_command,
+                                         bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                         padx=12, pady=5)
+        self.btn_refresh_cmd.pack(side="right")
+        self.lbl_cmd_meta = tk.Label(row2, text="", bg=CARD, fg=MUTED)
+        self.lbl_cmd_meta.pack(side="right", padx=(0, 10))
+
+        self.txt_summary = tk.Text(cmd_in, height=3, wrap="word", bd=0, relief="flat",
+                                   bg="#fbfcfd", fg=INK, padx=8, pady=6,
+                                   font=(self.family, 10))
+        self.txt_summary.pack(fill="x", pady=(8, 8))
+        self.txt_summary.configure(state="disabled")
+
+        self.canvas, self.items_frame = self._scroll_area(cmd_in)
 
     # ② 찌꺼기 청소 · 응급복구 ---------------------------------------------
     def _build_clean_tab(self):
@@ -5947,37 +5960,10 @@ class PCManagerApp(object):
     def _build_temp_section(self, parent):
         tk = self.tk
 
-        temp_card, temp_in = self._card(parent)
-        temp_card.pack(fill="both", expand=True, padx=16, pady=(8, 6))
-        row = tk.Frame(temp_in, bg=CARD)
-        row.pack(fill="x")
-        tk.Label(row, text="임시 파일 · 브라우저 캐시", bg=CARD, fg=INK,
-                 font=(self.family, 11, "bold")).pack(side="left")
-        self.btn_temp_clean = tk.Button(row, text="선택 폴더 비우기", command=self.on_clean_temp,
-                                        bg=ACCENT, fg="white", relief="flat", bd=0,
-                                        padx=16, pady=7, font=(self.family, 10, "bold"))
-        self.btn_temp_clean.pack(side="right")
-        self.btn_temp_scan = tk.Button(row, text="용량 새로 재기", command=self.on_scan_temp,
-                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
-                                       padx=12, pady=6)
-        self.btn_temp_scan.pack(side="right", padx=(0, 8))
-        self.lbl_temp_total = self._label(temp_in, "아직 재지 않았습니다. [용량 새로 재기]를 눌러 주세요.",
-                                          size=10, color=MUTED, wrap=1000)
-        self.lbl_temp_total.pack(fill="x", pady=(6, 0))
-        self.temp_canvas, self.temp_frame = self._scroll_area(temp_in, height=170)
-        self.var_purge = tk.IntVar(value=0)
-        tk.Checkbutton(temp_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음 — 빠름)",
-                       variable=self.var_purge, bg=CARD, activebackground=CARD,
-                       font=(self.family, 9)).pack(anchor="w", pady=(6, 0))
-        self.lbl_temp_note = self._label(
-            temp_in,
-            "· 지우는 것은 폴더 안의 내용뿐이고 폴더 자체는 남깁니다.\n"
-            "· 최근 1시간 안에 쓴 파일과 브라우저가 쓰고 있는 파일은 건너뜁니다(오류 없이).",
-            size=9, color=MUTED, wrap=1000)
-        self.lbl_temp_note.pack(fill="x", pady=(4, 0))
-
+        # v1.0.4 — 응급 복구 카드를 창 바닥에 '먼저' 붙인다.
+        #   목록 카드(expand=True)를 먼저 붙이면 창이 좁거나 DPI 배율이 클 때 이 카드가 0px 로 잘린다.
         fix_card, fix_in = self._card(parent)
-        fix_card.pack(fill="x", padx=16, pady=(0, 10))
+        fix_card.pack(side="bottom", fill="x", padx=16, pady=(0, 10))
         row2 = tk.Frame(fix_in, bg=CARD)
         row2.pack(fill="x")
         tk.Label(row2, text="응급 복구 (먹통일 때)", bg=CARD, fg=INK,
@@ -5998,6 +5984,36 @@ class PCManagerApp(object):
             "· 시스템 파일 검사: 윈도우가 자꾸 오류를 낼 때 (관리자 권한 확인 창이 뜹니다, 10~30분)",
             size=9, color=MUTED, wrap=1000)
         self.lbl_repair.pack(fill="x", pady=(8, 0))
+
+        temp_card, temp_in = self._card(parent)
+        temp_card.pack(fill="both", expand=True, padx=16, pady=(8, 6))
+        row = tk.Frame(temp_in, bg=CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="임시 파일 · 브라우저 캐시", bg=CARD, fg=INK,
+                 font=(self.family, 11, "bold")).pack(side="left")
+        self.btn_temp_clean = tk.Button(row, text="선택 폴더 비우기", command=self.on_clean_temp,
+                                        bg=ACCENT, fg="white", relief="flat", bd=0,
+                                        padx=16, pady=7, font=(self.family, 10, "bold"))
+        self.btn_temp_clean.pack(side="right")
+        self.btn_temp_scan = tk.Button(row, text="용량 새로 재기", command=self.on_scan_temp,
+                                       bg="#eceff3", fg=INK, relief="flat", bd=0,
+                                       padx=12, pady=6)
+        self.btn_temp_scan.pack(side="right", padx=(0, 8))
+        self.lbl_temp_total = self._label(temp_in, "아직 재지 않았습니다. [용량 새로 재기]를 눌러 주세요.",
+                                          size=10, color=MUTED, wrap=1000)
+        self.lbl_temp_total.pack(fill="x", pady=(6, 0))
+        self.lbl_temp_note = self._label(
+            temp_in,
+            "· 지우는 것은 폴더 안의 내용뿐이고 폴더 자체는 남깁니다.\n"
+            "· 최근 1시간 안에 쓴 파일과 브라우저가 쓰고 있는 파일은 건너뜁니다(오류 없이).",
+            size=9, color=MUTED, wrap=1000)
+        self.lbl_temp_note.pack(side="bottom", fill="x", pady=(4, 0))
+
+        self.var_purge = tk.IntVar(value=0)
+        tk.Checkbutton(temp_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음 — 빠름)",
+                       variable=self.var_purge, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(side="bottom", anchor="w", pady=(6, 0))
+        self.temp_canvas, self.temp_frame = self._scroll_area(temp_in, height=170)
 
     # ②-1 개발·AI 찌꺼기 ----------------------------------------------------
     def _build_dev_section(self, parent):
@@ -6020,18 +6036,20 @@ class PCManagerApp(object):
             dev_in, "아직 찾지 않았습니다. [개발·AI 찌꺼기 찾기]를 눌러 주세요.",
             size=10, color=MUTED, wrap=980)
         self.lbl_dev_total.pack(fill="x", pady=(6, 0))
-        self.dev_canvas, self.dev_frame = self._scroll_area(dev_in, height=250)
-        self.var_dev_purge = tk.IntVar(value=0)
-        tk.Checkbutton(dev_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음)",
-                       variable=self.var_dev_purge, bg=CARD, activebackground=CARD,
-                       font=(self.family, 9)).pack(anchor="w", pady=(6, 0))
+        # v1.0.4 — 체크박스·안내 줄을 바닥에 먼저 붙여, 목록 칸이 남는 높이를 가져가도 잘리지 않게 한다.
         self.lbl_dev_note = self._label(
             dev_in,
             "· 소스 코드와 .git 은 목록에도 지울 대상에도 넣지 않습니다.\n"
             "· 안전=다시 받으면 그만인 캐시 / 주의=다시 설치·빌드가 필요할 수 있음 / 삭제 금지=프로그램 본체\n"
             "· 휴지통으로 옮기면 사라진 용량은 [휴지통 비우기]를 해야 실제로 늘어납니다.",
             size=9, color=MUTED, wrap=980)
-        self.lbl_dev_note.pack(fill="x", pady=(4, 0))
+        self.lbl_dev_note.pack(side="bottom", fill="x", pady=(4, 0))
+
+        self.var_dev_purge = tk.IntVar(value=0)
+        tk.Checkbutton(dev_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음)",
+                       variable=self.var_dev_purge, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(side="bottom", anchor="w", pady=(6, 0))
+        self.dev_canvas, self.dev_frame = self._scroll_area(dev_in, height=250)
 
     # ②-2 중복 · 옛날 설치파일 ---------------------------------------------
     def _build_dup_section(self, parent):
@@ -6054,18 +6072,20 @@ class PCManagerApp(object):
             dup_in, "아직 찾지 않았습니다. [중복·설치파일 찾기]를 눌러 주세요.",
             size=10, color=MUTED, wrap=980)
         self.lbl_dup_total.pack(fill="x", pady=(6, 0))
-        self.dup_canvas, self.dup_frame = self._scroll_area(dup_in, height=250)
-        self.var_dup_purge = tk.IntVar(value=0)
-        tk.Checkbutton(dup_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음)",
-                       variable=self.var_dup_purge, bg=CARD, activebackground=CARD,
-                       font=(self.family, 9)).pack(anchor="w", pady=(6, 0))
+        # v1.0.4 — 체크박스·안내 줄을 바닥에 먼저 붙여, 목록 칸이 남는 높이를 가져가도 잘리지 않게 한다.
         self.lbl_dup_note = self._label(
             dup_in,
             "· 이름에 (1)이 붙어 있어도 내용(크기·SHA256)이 다르면 중복으로 묶지 않습니다.\n"
             "· 원본으로 둔 파일은 체크할 수 없습니다. 옛날 설치파일은 체크해야만 지우기 목록에 들어갑니다.\n"
             "· Windows·Program Files 같은 시스템 폴더는 찾지도 지우지도 않습니다.",
             size=9, color=MUTED, wrap=980)
-        self.lbl_dup_note.pack(fill="x", pady=(4, 0))
+        self.lbl_dup_note.pack(side="bottom", fill="x", pady=(4, 0))
+
+        self.var_dup_purge = tk.IntVar(value=0)
+        tk.Checkbutton(dup_in, text="휴지통에 넣지 않고 바로 지우기 (되살릴 수 없음)",
+                       variable=self.var_dup_purge, bg=CARD, activebackground=CARD,
+                       font=(self.family, 9)).pack(side="bottom", anchor="w", pady=(6, 0))
+        self.dup_canvas, self.dup_frame = self._scroll_area(dup_in, height=250)
 
     # ②-3 RAM 쾌적화 --------------------------------------------------------
     def _build_ram_section(self, parent):
