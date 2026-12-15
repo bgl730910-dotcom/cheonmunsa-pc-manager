@@ -37,7 +37,7 @@ import urllib.request
 # ---------------------------------------------------------------------------
 
 PROGRAM_NAME = "천문사 PC 관리"
-PROGRAM_VERSION = "1.0.0"
+PROGRAM_VERSION = "1.0.1"
 PROGRAM_ID = "cheonmunsa.pc_manager"
 SCHEMA_VERSION = 1
 
