@@ -264,6 +264,19 @@ def win_norm(path):
     return ntpath.normcase(ntpath.normpath(text))
 
 
+def tidy_path(path, env=None):
+    """실제 파일 접근에 쓸 경로로 다듬는다(따옴표·앞뒤 공백·끝 백슬래시·환경변수)."""
+    if not isinstance(path, str):
+        return ""
+    text = expand_win_vars(path.strip().strip('"').strip("'"), env)
+    if not text:
+        return ""
+    text = ntpath.normpath(text) if IS_WINDOWS else os.path.normpath(text)
+    if len(text) > 3 and (text.endswith("\\") or text.endswith("/")):
+        text = text.rstrip("\\/")
+    return text
+
+
 def expand_win_vars(path, env=None):
     """%TEMP% 같은 Windows 환경변수를 직접 풀어 준다(리눅스 시험에서도 동일 동작)."""
     env = os.environ if env is None else env
@@ -990,6 +1003,51 @@ def _ps_quote(text):
     return str(text).replace("'", "''")
 
 
+RECYCLE_ONE_DIR = ("[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('%s',"
+                   "[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,"
+                   "[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)")
+RECYCLE_ONE_FILE = ("[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('%s',"
+                    "[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,"
+                    "[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)")
+
+
+def build_recycle_script(entries):
+    """휴지통 이동 지시를 '반복문 없는 나열문'으로 만든다(반복문·JSON 없이).
+
+    아이템마다 `try { ...; Write-Output 'ok:<id>' } catch { Write-Output ('err:<id> ' + 메시지) }`
+    한 줄씩만 쓰므로 PowerShell 문법 오류 위험이 가장 적다.
+    """
+    lines = ["$ErrorActionPreference = 'Continue'",
+             "try { Add-Type -AssemblyName Microsoft.VisualBasic | Out-Null } catch { }"]
+    for entry in entries:
+        path = _ps_quote(entry.get("path") or "")
+        template = RECYCLE_ONE_DIR if entry.get("is_dir") else RECYCLE_ONE_FILE
+        call = template % path
+        eid = _ps_quote(entry.get("id") or "")
+        lines.append("try { %s; Write-Output 'ok:%s' } catch { Write-Output ('err:%s ' + $_.Exception.Message) }"
+                     % (call, eid, eid))
+    return "\n".join(lines)
+
+
+def parse_recycle_output(text):
+    """'ok:1' / 'err:2 메시지' 줄을 읽어 {'1': (True, ''), '2': (False, '메시지')} 로."""
+    result = {}
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("ok:"):
+            rid = line[3:].strip()
+            if rid:
+                result[rid] = (True, "")
+        elif line.startswith("err:"):
+            body = line[4:].strip()
+            parts = body.split(" ", 1)
+            rid = parts[0].strip()
+            message = parts[1].strip() if len(parts) > 1 else ""
+            if rid:
+                result[rid] = (False, message or "휴지통으로 옮기지 못했습니다.")
+    return result
+
+
 def run_powershell(script, timeout=120):
     """PowerShell 스크립트를 UTF-16LE Base64(-EncodedCommand)로 실행한다."""
     if not IS_WINDOWS:
@@ -1277,6 +1335,40 @@ def get_startup_items():
 # 진단 보고서 만들기
 # ---------------------------------------------------------------------------
 
+def check_environment():
+    """이 PC에서 프로그램의 주요 기능이 준비되어 있는지 확인한다(진단 보고서에도 담김)."""
+    info = {
+        "python": sys.version.split()[0],
+        "os": platform.platform(),
+        "tkinter": False,
+        "powershell": False,
+        "powershell_version": "",
+        "recycle_api": False,
+        "recycle_message": "",
+    }
+    try:
+        import tkinter  # noqa: F401
+        info["tkinter"] = True
+    except Exception as exc:
+        info["tkinter_error"] = str(exc)
+    if not IS_WINDOWS:
+        info["note"] = "Windows 전용 확인은 윈도우에서만 됩니다."
+        return info
+    ok, out, err = run_powershell("$PSVersionTable.PSVersion.ToString()", timeout=30)
+    info["powershell"] = bool(ok and out.strip())
+    info["powershell_version"] = (out or "").strip()[:20]
+    if not info["powershell"]:
+        info["recycle_message"] = (err or "PowerShell을 실행하지 못했습니다.")[:300]
+        return info
+    ok2, out2, err2 = run_powershell(
+        "try { Add-Type -AssemblyName Microsoft.VisualBasic | Out-Null; 'ok' } "
+        "catch { 'fail: ' + $_.Exception.Message }", timeout=45)
+    info["recycle_api"] = bool(ok2 and "ok" in (out2 or ""))
+    if not info["recycle_api"]:
+        info["recycle_message"] = (out2 or err2 or "").strip()[:300]
+    return info
+
+
 def build_report(share_dir=None, program_dir=None, progress=None,
                  include_processes=True, include_events=True):
     started = time.time()
@@ -1340,6 +1432,7 @@ def build_report(share_dir=None, program_dir=None, progress=None,
             "channel_dir": channel_dir(share_dir, create=False),
         },
         "pc": pc_identity(),
+        "environment": check_environment(),
         "share_dir": share_dir,
         "disks": disks,
         "big_folders": big_folders,
@@ -1406,7 +1499,7 @@ def normalize_command(raw, share_dir=None, program_dir=None, env=None):
         if not isinstance(entry, dict):
             continue
         path = entry.get("path") or entry.get("경로") or ""
-        path = str(path).strip()
+        path = tidy_path(str(path).strip(), env)
         if not path:
             continue
         item_id = entry.get("id")
@@ -1487,72 +1580,22 @@ def load_command(share_dir, program_dir=None, env=None):
 # 휴지통으로 옮기기
 # ---------------------------------------------------------------------------
 
-RECYCLE_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-$listFile = '@LIST@'
-$outFile = '@OUT@'
-try { Add-Type -AssemblyName Microsoft.VisualBasic } catch {}
-$items = @(Get-Content -LiteralPath $listFile -Raw -Encoding UTF8 | ConvertFrom-Json)
-$results = @()
-foreach ($it in $items) {
-  $p = [string]$it.path
-  $isDir = [bool]$it.is_dir
-  $ok = $false
-  $msg = ''
-  try {
-    if ($isDir) {
-      [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
-    } else {
-      [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
-    }
-    if (Test-Path -LiteralPath $p) { $msg = '휴지통으로 옮긴 뒤에도 경로가 남아 있습니다.' } else { $ok = $true }
-  } catch {
-    $msg = [string]$_.Exception.Message
-    if (-not $msg) { $msg = [string]$_.Exception.GetType().FullName }
-  }
-  $results += [pscustomobject]@{ id = [string]$it.id; ok = $ok; message = $msg }
-}
-$json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
-[System.IO.File]::WriteAllText($outFile, $json, (New-Object System.Text.UTF8Encoding($false)))
-"""
-
-
 def _recycle_via_powershell(entries, timeout=None):
-    """entries: [{'id','path','is_dir'}] → {id: (ok, message)}"""
+    """entries: [{'id','path','is_dir'}] → ({id: (ok, message)}, 오류메시지)"""
     if not IS_WINDOWS:
         return {}, "Windows가 아니어서 휴지통을 사용할 수 없습니다."
+    if not entries:
+        return {}, ""
     if timeout is None:
-        timeout = min(600, 60 + 20 * max(1, len(entries)))
-    tmpdir = tempfile.mkdtemp(prefix="cm-del-")
-    list_path = os.path.join(tmpdir, "list.json")
-    out_path = os.path.join(tmpdir, "out.json")
-    try:
-        payload = [{"id": str(e["id"]), "path": e["path"], "is_dir": bool(e.get("is_dir"))}
-                   for e in entries]
-        with open(list_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(payload, ensure_ascii=False))
-        script = RECYCLE_SCRIPT.replace("@LIST@", _ps_quote(list_path)).replace("@OUT@", _ps_quote(out_path))
-        ok, _out, err = run_powershell(script, timeout=timeout)
-        if not ok:
-            return {}, err or "PowerShell 실행 실패"
-        if not os.path.exists(out_path):
-            return {}, "휴지통 처리 결과를 받지 못했습니다."
-        with open(out_path, "r", encoding="utf-8-sig") as f:
-            raw = f.read().strip()
-        if not raw:
-            return {}, "휴지통 처리 결과가 비어 있습니다."
-        data = json.loads(raw)
-        result = {}
-        for row in _as_list(data):
-            if not isinstance(row, dict):
-                continue
-            rid = str(row.get("id"))
-            result[rid] = (bool(row.get("ok")), str(row.get("message") or ""))
-        return result, ""
-    except Exception as exc:
-        return {}, str(exc)
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        timeout = min(900, 90 + 20 * max(1, len(entries)))
+    script = build_recycle_script(entries)
+    ok, out, err = run_powershell(script, timeout=timeout)
+    parsed = parse_recycle_output(out)
+    if not parsed:
+        return {}, err or "휴지통 처리 결과를 받지 못했습니다."
+    if not ok and not parsed:
+        return {}, err or "PowerShell 실행 실패"
+    return parsed, ""
 
 
 def measure_size(path, limit_seconds=20.0):
@@ -1577,7 +1620,7 @@ def execute_deletions(items, share_dir=None, program_dir=None, dry_run=False,
     ordered = sorted(items, key=lambda it: len(str(it.get("path") or "")))
     for item in ordered:
         item_id = str(item.get("id") or "")
-        path = str(item.get("path") or "")
+        path = tidy_path(str(item.get("path") or ""), env)
         allowed, reason, norm = check_deletable(path, protect_extra=protect, env=env,
                                                 check_exists=True)
         if not allowed:
@@ -2185,7 +2228,23 @@ class PCManagerApp(object):
         self._refresh_last_report()
         if "--no-update" not in sys.argv:
             threading.Thread(target=self._auto_update, daemon=True).start()
+        threading.Thread(target=self._env_check, daemon=True).start()
         self._poll_command()
+
+    def _env_check(self):
+        try:
+            info = check_environment()
+        except Exception:
+            return
+        if IS_WINDOWS and not info.get("recycle_api"):
+            message = info.get("recycle_message") or "알 수 없는 이유"
+            log_line("휴지통 기능 확인 실패: %s" % message)
+            self._ui(self.set_status,
+                     "주의 — 이 PC에서 휴지통 기능을 확인하지 못했습니다. "
+                     "[진단 보고서 보내기]는 그대로 되고, 삭제만 안 될 수 있습니다. (%s)" % message,
+                     WARN)
+        elif IS_WINDOWS and not info.get("tkinter"):
+            self._ui(self.set_status, "화면 도구(tkinter)가 없습니다. 파이썬을 다시 설치해 주세요.", WARN)
 
     def _auto_update(self):
         info = check_update()
