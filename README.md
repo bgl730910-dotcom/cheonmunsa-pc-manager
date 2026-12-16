@@ -1,4 +1,4 @@
-# 천문사 PC 관리 v1.0.4
+# 천문사 PC 관리 v1.0.5
 
 피클(비서)과 이 PC가 구글 드라이브 공유함 `천문사_피클_공유함` 을 통해 진단 내용과 정리 처방을
 주고받으면서, 컴퓨터 관리까지 한 화면에서 하는 Windows 10/11 용 프로그램입니다.
@@ -12,7 +12,7 @@
 | `pc_manager.py` | 프로그램 본체 |
 | `version.json` | 버전 표시와 자동 업데이트 안내 |
 | `사용법.txt` | 3단계 사용법 |
-| `천문사_PC관리_확인.bat` (선택) | 설치가 제대로 됐는지 스스로 60여 가지를 시험 |
+| `천문사_PC관리_확인.bat` (선택) | 설치가 제대로 됐는지 스스로 70여 가지를 시험 |
 | `verify_windows.py` (선택) | 위 확인 배치가 부르는 검사 스크립트 |
 
 프로그램 파일 셋(`bat`·`py`·`json`)은 **항상 같은 폴더**에 두세요.
@@ -115,6 +115,8 @@ AI 도구와 개발 도구가 쌓아 두는 큰 폴더를 찾아 **용량·마�
   - 레지스트리 항목은 `HKCU\Software\CheonmunsaPCManager\DisabledRun` 백업 키로 옮깁니다.
   - 바로가기는 `%APPDATA%\CheonmunsaPCManager\DisabledStartup\` 으로 옮깁니다.
 - **[다시 켜기]** 로 언제든 원래 자리로 되돌립니다(원래 명령·종류 그대로).
+- 처방전(`pc_command.json`)의 `disable_startup`·`enable_startup` 에 `kind: "folder"` 와 `path` 를
+  적어 보내면 시작프로그램 폴더 항목도 한 번에 끄고 켜며, `kind`·`location` 이 없어도 폴더 경로면 폴더 항목으로 알아봅니다(v1.0.5).
 - 공용(HKLM)·공용 시작프로그램 항목은 **보기만** 됩니다(관리자 권한 필요).
 - 백신·보안 프로그램(SecurityHealth, Defender 등)은 끄기가 막혀 있습니다.
 
@@ -271,6 +273,21 @@ py -3 pc_manager.py --dry-run-prescription <지시 파일>   처방을 시험 �
 - 설정·로그: `%APPDATA%\CheonmunsaPCManager\` (`config.json`, `app.log`,
   `startup_backup.json`, `DisabledStartup\`)
 - 실패 시 `app.log` 를 보내 주시면 원인을 바로 찾을 수 있습니다.
+
+## v1.0.5 에서 달라진 점
+
+- **시작 프로그램 끄기가 하나도 되지 않던 문제 2가지 수정**(비서가 보낸 `pc_command.json` 27건 전부 실패).
+  - **레지스트리 항목** — 끈 항목을 보관하는 백업 키 주소에 `HKCU\` 가 빠져, 있는 항목도
+    `레지스트리 위치가 올바르지 않습니다: Software\CheonmunsaPCManager\DisabledRun` 으로 전부 실패했습니다.
+    백업 키를 `HKCU\Software\CheonmunsaPCManager\DisabledRun` 로 바로잡아 끄기·다시 켜기가 모두 됩니다.
+  - **시작프로그램 폴더 항목** — 처방전의 `kind: "folder"` 를 보지 않고 `location` 만 보아,
+    `C:\Users\...\Startup` 폴더 항목을 레지스트리로 잘못 알아보고 `알 수 없는 시작프로그램 위치입니다.`
+    로 11건을 막았습니다. 이제 `kind`(`folder`·`startup_folder`·`폴더`)를 먼저 보고, `kind` 가 없어도
+    `location` 이 드라이브 경로(`:`)이거나 `\Startup` 이면 폴더 항목으로 알아봅니다.
+  - 끈 폴더 항목은 보관 목록에 `사용자 시작프로그램` 같은 원래 자리 이름으로 남습니다.
+- 확인 배치(`천문사_PC관리_확인.bat`)에 **시작프로그램 폴더 항목 끄기/다시 켜기(실제 파일)** 와
+  **백업 키 하이브 접두사** 시험을 더했습니다.
+- 기능·진단 보고서 형식·처방전 형식은 v1.0.4 와 같습니다(버그 수정만).
 
 ## v1.0.4 에서 달라진 점
 

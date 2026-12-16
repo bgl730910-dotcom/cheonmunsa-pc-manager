@@ -37,6 +37,14 @@
   0px 로 잘렸다. 이제 바닥에 붙을 카드(3번 카드·② 탭의 응급 복구 카드·각 칸의 체크박스와 안내 줄·
   창 맨 아래 상태 줄)를 남는 높이를 가져가는 칸보다 '먼저' 붙여, 창이 작아도 절대 사라지지 않는다.
 
+  [v1.0.5에서 고친 것] 비서가 보낸 처방전(pc_command.json)의 '시작 프로그램 끄기'가 전부 실패하던 문제 두 가지.
+  ① 레지스트리 끄기 — 끈 항목을 보관하는 백업 키 주소에 `HKCU\\` 가 빠져 있어, 있는 항목도
+  '레지스트리 위치가 올바르지 않습니다'로 하나도 끄지 못했다. 이제 `HKCU\\Software\\CheonmunsaPCManager\\DisabledRun`
+  으로 바로잡아 끄기·다시 켜기가 모두 된다(기존 ③ 탭에서 끈 항목도 그대로 되살아난다).
+  ② 시작프로그램 폴더 끄기 — 처방전의 폴더 항목(kind: folder, location: C:\\Users\\...\\Startup)을
+  레지스트리 항목으로 잘못 알아보아 '알 수 없는 시작프로그램 위치입니다'로 막혔다. 이제 kind 와 경로를
+  함께 보고 폴더 항목으로 제대로 처리하며, 보관 목록에도 '사용자 시작프로그램' 같은 이름으로 남는다.
+
 외부 라이브러리 없음(Python 3.8+ 표준 라이브러리만 사용). Windows 10/11 기준.
 """
 
@@ -66,7 +74,7 @@ import urllib.request
 # ---------------------------------------------------------------------------
 
 PROGRAM_NAME = "천문사 PC 관리"
-PROGRAM_VERSION = "1.0.4"
+PROGRAM_VERSION = "1.0.5"
 PROGRAM_ID = "cheonmunsa.pc_manager"
 SCHEMA_VERSION = 1
 
@@ -1468,7 +1476,7 @@ def join_path(base, *parts):
 # 시작 프로그램 (읽기 · 끄기 · 다시 켜기)
 # ---------------------------------------------------------------------------
 
-STARTUP_BACKUP_KEY = r"Software\CheonmunsaPCManager\DisabledRun"
+STARTUP_BACKUP_KEY = r"HKCU\Software\CheonmunsaPCManager\DisabledRun"
 STARTUP_BACKUP_FOLDER = "DisabledStartup"
 
 # 끄면 위험한 항목(백신·보안). 목록에 뜨되 [끄기]는 막는다.
@@ -4586,13 +4594,44 @@ def _action_paths(entry):
     return out
 
 
+FOLDER_KIND_WORDS = ("folder", "startup_folder", "folder_shortcut", "shortcut",
+                     "폴더", "시작프로그램 폴더", "바로가기")
+REGISTRY_KIND_WORDS = ("registry", "reg", "run", "레지스트리")
+
+
+def startup_folder_label(target, env=None):
+    """시작프로그램 폴더 경로에 붙는 이름(사용자/공용). 모르면 '시작프로그램 폴더'."""
+    env = os.environ if env is None else env
+    norm = win_norm(target)
+    if norm:
+        for label, folder, _scope in startup_folder_paths(env):
+            base = win_norm(folder)
+            if norm == base or _is_under(norm, base):
+                return label
+    return "시작프로그램 폴더"
+
+
 def _startup_kind_of(entry):
-    """레지스트리 항목인지 시작프로그램 폴더 항목인지 판단한다."""
+    """레지스트리 항목인지 시작프로그램 폴더 항목인지 판단한다.
+
+    v1.0.5 — 비서가 보낸 처방전은 kind("folder"/"registry")를 적어 보낸다. 그것을
+    보지 않고 location 만 보면, 시작프로그램 폴더 항목(location = C:\\Users\\...\\Startup,
+    path = ...\\xxx.vbs)이 레지스트리로 잘못 잡혀 '알 수 없는 시작프로그램 위치'로 막힌다.
+    """
+    explicit = str(entry.get("kind") or entry.get("종류") or "").strip().lower()
     location = str(entry.get("location") or entry.get("위치") or "").strip()
     path = str(entry.get("path") or entry.get("경로") or "").strip()
-    if location.lower() in ("folder", "startup_folder", "시작프로그램 폴더", "폴더"):
+    loc_low = location.lower()
+    # 레지스트리 위치에는 드라이브 문자(:)가 들어가지 않는다. location 이 폴더 경로면 폴더 항목.
+    if loc_low in FOLDER_KIND_WORDS:
         return "folder"
-    if location and ("\\run" in location.lower() or location.lower().startswith(("hkcu", "hklm"))):
+    if location and (":" in loc_low or "\\startup" in loc_low or loc_low.endswith("\\시작프로그램")):
+        return "folder"
+    if explicit in FOLDER_KIND_WORDS:
+        return "folder"
+    if explicit in REGISTRY_KIND_WORDS:
+        return "registry"
+    if location and ("\\run" in loc_low or loc_low.startswith(("hkcu", "hklm", "hkcr", "hku"))):
         return "registry"
     if path and not location:
         return "folder"
@@ -4678,8 +4717,10 @@ def normalize_action(entry, index=0, env=None):
         kind_of = _startup_kind_of(entry)
         location = _normalize_location(entry.get("location") or entry.get("위치"))
         path = str(entry.get("path") or entry.get("경로") or "").strip()
+        label = (startup_location_label(location) if kind_of == "registry"
+                 else startup_folder_label(path or location, env))
         action["params"] = {"name": name, "location": location, "kind": kind_of, "path": path,
-                            "location_label": startup_location_label(location)}
+                            "location_label": label}
         if not name and not path:
             action["blocked_reason"] = "무엇을 켜거나 끌지(이름)가 없습니다."
             return action
@@ -4699,8 +4740,7 @@ def normalize_action(entry, index=0, env=None):
             return action
         action["executable"] = True
         action["detail"] = "%s (%s)" % (name or os.path.basename(path),
-                                        startup_location_label(location)
-                                        if kind_of == "registry" else "시작프로그램 폴더")
+                                        label)
         return action
 
     if kind == "kill_process":
